@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { normalizeSkillFile, parseSkillMarkdown } from './frontmatter.mjs';
+import { normalizeSkillFile, parseSkillMarkdown, setDisableModelInvocation } from './frontmatter.mjs';
 import { normPath, toPosix } from './paths.mjs';
 import { scanSkillSources } from './scanner.mjs';
 import { buildCatalogRows, loadCatalog, saveCatalog } from './search.mjs';
@@ -17,6 +17,8 @@ export const MD_END = '<!-- AGENT_SKILL_SHELF_END -->';
 
 export const DEFAULT_CODEX_BUDGET = 8000;
 export const MAX_CODEX_BUDGET = 10000;
+export const ANTIGRAVITY_EXTENSIONS_BUDGET = 20000;
+export const ANTIGRAVITY_BUDGET_WARN_RATIO = 0.75;
 
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -477,16 +479,37 @@ export function syncShelfIncremental(env, options = {}) {
       });
     }
 
+    let antigravityHiddenResult = null;
+    let nextAntigravityHiddenPaths = Array.isArray(cfg.antigravityHiddenAgentsPaths)
+      ? cfg.antigravityHiddenAgentsPaths
+      : [];
+    if ((cfg.hosts || []).includes('antigravity') && cfg.antigravityHideAgents) {
+      antigravityHiddenResult = syncAntigravityHiddenAgents(
+        scan,
+        coreSet,
+        nextAntigravityHiddenPaths,
+        { dryRun }
+      );
+      nextAntigravityHiddenPaths = antigravityHiddenResult.managedHiddenPaths;
+    }
+
     const budgetChanged = options.codexBudget !== undefined && targetBudget !== cfg.codexBudget;
-    if (!dryRun && budgetChanged) {
+    const hiddenPathsChanged =
+      Boolean(antigravityHiddenResult) &&
+      JSON.stringify([...nextAntigravityHiddenPaths].sort()) !==
+        JSON.stringify([...(cfg.antigravityHiddenAgentsPaths || [])].sort());
+    if (!dryRun && (budgetChanged || hiddenPathsChanged)) {
       saveShelfConfig(env, {
         ...cfg,
         codexBudget: targetBudget,
+        antigravityHiddenAgentsPaths: nextAntigravityHiddenPaths,
         updatedAt: nowIso,
       });
     }
 
-    const configChanged = Boolean(codexResult?.configChanged);
+    const configChanged = Boolean(
+      codexResult?.configChanged || antigravityHiddenResult?.changedCount > 0 || hiddenPathsChanged
+    );
     const issues = [...scan.scanErrors, ...scan.issueSkills.map(i => ({ type: 'frontmatter_issue', path: i.path, detail: i.issues.join(',') }))];
 
     if (!dryRun && (newlyAdded.length || stalePaths.length || issues.length || catalogChanged || configChanged)) {
@@ -528,11 +551,38 @@ export function syncShelfIncremental(env, options = {}) {
   }
 }
 
+/**
+ * Read ~/.gemini/config/config.json and return the set of plugin names explicitly disabled (`enabled: false`).
+ * @param {object} env
+ * @returns {Set<string>}
+ */
+export function loadDisabledAntigravityPlugins(env) {
+  const disabled = new Set();
+  const cfgPath = env.antigravityConfigPath || path.join(env.geminiConfigHome, 'config.json');
+  if (!fs.existsSync(cfgPath)) return disabled;
+  try {
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const plugins = raw?.plugins;
+    if (plugins && typeof plugins === 'object') {
+      for (const [name, meta] of Object.entries(plugins)) {
+        if (meta && meta.enabled === false) {
+          disabled.add(name);
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed config.json
+  }
+  return disabled;
+}
+
 function collectOtherAntigravityPluginSkills(env) {
   const occupied = new Set();
   if (!fs.existsSync(env.antigravityPluginsDir)) return occupied;
+  const disabledPlugins = loadDisabledAntigravityPlugins(env);
   for (const pluginEnt of fs.readdirSync(env.antigravityPluginsDir, { withFileTypes: true })) {
     if (!pluginEnt.isDirectory() || pluginEnt.name === 'skill-shelf') continue;
+    if (disabledPlugins.has(pluginEnt.name)) continue;
     const skillsDir = path.join(env.antigravityPluginsDir, pluginEnt.name, 'skills');
     if (!fs.existsSync(skillsDir)) continue;
     for (const skEnt of fs.readdirSync(skillsDir, { withFileTypes: true })) {
@@ -542,6 +592,146 @@ function collectOtherAntigravityPluginSkills(env) {
     }
   }
   return occupied;
+}
+
+/**
+ * Audit Antigravity 2.0's upfront skill catalog budget (20,000-token extensions cap shared with MCP/subagents).
+ * Scans active (non-disabled) skills in ~/.agents/skills and all enabled Antigravity plugins.
+ * @param {object} env
+ * @param {object} [scanResult]
+ * @returns {object}
+ */
+export function auditAntigravityBudget(env, scanResult = null) {
+  const scan = scanResult || scanSkillSources(env);
+  const disabledPlugins = loadDisabledAntigravityPlugins(env);
+  const activeSkills = [];
+  const activeAgentsNames = new Set();
+  const activePluginNames = new Set();
+
+  for (const entry of scan.entries) {
+    if (entry.source !== 'agents') continue;
+    if (entry.disabledByFrontmatter) continue;
+    activeAgentsNames.add(entry.name);
+    activeSkills.push({
+      name: entry.name,
+      source: 'agents',
+      path: entry.path,
+      catalogChars: entry.catalogChars,
+    });
+  }
+
+  let enabledPluginsCount = 0;
+  let activePluginSkillsCount = 0;
+  if (fs.existsSync(env.antigravityPluginsDir)) {
+    for (const pluginEnt of fs.readdirSync(env.antigravityPluginsDir, { withFileTypes: true })) {
+      if (!pluginEnt.isDirectory()) continue;
+      if (disabledPlugins.has(pluginEnt.name)) continue;
+      enabledPluginsCount += 1;
+      const skillsDir = path.join(env.antigravityPluginsDir, pluginEnt.name, 'skills');
+      if (!fs.existsSync(skillsDir)) continue;
+      for (const skEnt of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+        if (!skEnt.isDirectory() || skEnt.name.startsWith('.')) continue;
+        const mdPath = path.join(skillsDir, skEnt.name, 'SKILL.md');
+        if (!fs.existsSync(mdPath)) continue;
+        try {
+          const parsed = parseSkillMarkdown(fs.readFileSync(mdPath, 'utf8'), skEnt.name);
+          if (parsed.disabledByFrontmatter) continue;
+          activePluginSkillsCount += 1;
+          activePluginNames.add(skEnt.name);
+          activeSkills.push({
+            name: skEnt.name,
+            source: `plugin:${pluginEnt.name}`,
+            path: toPosix(mdPath),
+            catalogChars: skEnt.name.length + parsed.description.length + 12,
+          });
+        } catch {
+          // Ignore unreadable plugin SKILL.md
+        }
+      }
+    }
+  }
+
+  const crossSourceCollisions = [...activeAgentsNames]
+    .filter(name => activePluginNames.has(name))
+    .sort();
+  const totalCatalogChars = activeSkills.reduce((sum, s) => sum + s.catalogChars, 0);
+  const estimatedTokens = Math.ceil(totalCatalogChars / 4);
+  const budgetUsagePercent = Math.round((estimatedTokens / ANTIGRAVITY_EXTENSIONS_BUDGET) * 100);
+  const topHeavySkills = [...activeSkills]
+    .sort((a, b) => b.catalogChars - a.catalogChars)
+    .slice(0, 10)
+    .map(s => ({ name: s.name, source: s.source, catalogChars: s.catalogChars }));
+
+  return {
+    budgetTokens: ANTIGRAVITY_EXTENSIONS_BUDGET,
+    activeAgentsSkillsCount: activeAgentsNames.size,
+    activePluginSkillsCount,
+    totalActiveSkillsCount: activeSkills.length,
+    enabledPluginsCount,
+    disabledPluginsSkippedCount: disabledPlugins.size,
+    totalCatalogChars,
+    estimatedTokens,
+    budgetUsagePercent,
+    overWarningThreshold: estimatedTokens >= ANTIGRAVITY_EXTENSIONS_BUDGET * ANTIGRAVITY_BUDGET_WARN_RATIO,
+    overBudget: estimatedTokens >= ANTIGRAVITY_EXTENSIONS_BUDGET,
+    crossSourceCollisions,
+    topHeavySkills,
+  };
+}
+
+function syncAntigravityHiddenAgents(scanResult, coreSet, prevManagedHiddenPaths = [], options = {}) {
+  const prevNormSet = new Set(prevManagedHiddenPaths.map(p => normPath(p)));
+  const nextManagedMap = new Map();
+  const hiddenNow = [];
+  const unhiddenNow = [];
+  const skippedNoFrontmatter = [];
+  let preservedUpstreamHiddenCount = 0;
+
+  for (const entry of scanResult.entries) {
+    if (entry.source !== 'agents') continue;
+    const key = entry.normPath;
+    const wasManaged = prevNormSet.has(key);
+    const isCore = coreSet.has(entry.name);
+
+    if (!isCore) {
+      // Upstream user-only skill already had disable-model-invocation: true before we touched it.
+      if (entry.disabledByFrontmatter && !wasManaged) {
+        preservedUpstreamHiddenCount += 1;
+        continue;
+      }
+      if (!entry.hasFrontmatter) {
+        skippedNoFrontmatter.push(entry.name);
+        continue;
+      }
+      const res = setDisableModelInvocation(entry.path, true, { dryRun: options.dryRun });
+      if (res.changed) hiddenNow.push(entry.name);
+      if (!res.skipped) {
+        nextManagedMap.set(key, entry.path);
+      }
+    } else if (wasManaged) {
+      const res = setDisableModelInvocation(entry.path, false, { dryRun: options.dryRun });
+      if (res.changed) unhiddenNow.push(entry.name);
+    }
+  }
+
+  // Keep tracking any previously managed path that still exists on disk and wasn't explicitly unhidden
+  const diskKeys = new Set(scanResult.entries.filter(e => e.source === 'agents').map(e => e.normPath));
+  for (const prevPath of prevManagedHiddenPaths) {
+    const key = normPath(prevPath);
+    if (!diskKeys.has(key) && fs.existsSync(prevPath)) {
+      nextManagedMap.set(key, prevPath);
+    }
+  }
+
+  const managedHiddenPaths = [...nextManagedMap.values()].sort();
+  return {
+    managedHiddenPaths,
+    hiddenNow,
+    unhiddenNow,
+    skippedNoFrontmatter,
+    preservedUpstreamHiddenCount,
+    changedCount: hiddenNow.length + unhiddenNow.length,
+  };
 }
 
 function buildManagerSkillMarkdown(env) {
@@ -610,7 +800,7 @@ export function applyAntigravity(env, scanResult, coreSet, options = {}) {
     const pluginJson = {
       name: 'skill-shelf',
       displayName: 'Agent Skill Shelf',
-      version: '0.2.0',
+      version: '0.3.0',
       description: 'Tiered Core skills plus fast local routing and auto-sync for the On-Demand Skill Shelf.',
     };
     fs.writeFileSync(
@@ -646,6 +836,25 @@ export function applyAntigravity(env, scanResult, coreSet, options = {}) {
     }
   }
 
+  let hiddenAgentsResult = {
+    managedHiddenPaths: Array.isArray(options.antigravityHiddenAgentsPaths)
+      ? options.antigravityHiddenAgentsPaths
+      : [],
+    hiddenNow: [],
+    unhiddenNow: [],
+    skippedNoFrontmatter: [],
+    preservedUpstreamHiddenCount: 0,
+    changedCount: 0,
+  };
+  if (options.antigravityHideAgents) {
+    hiddenAgentsResult = syncAntigravityHiddenAgents(
+      scanResult,
+      coreSet,
+      hiddenAgentsResult.managedHiddenPaths,
+      { dryRun: options.dryRun }
+    );
+  }
+
   return {
     host: 'antigravity',
     pluginDir,
@@ -653,11 +862,17 @@ export function applyAntigravity(env, scanResult, coreSet, options = {}) {
     syncedSkills: synced,
     skippedCollisions,
     normalized,
+    hideAgentsFrontmatter: Boolean(options.antigravityHideAgents),
+    antigravityHiddenAgentsPaths: hiddenAgentsResult.managedHiddenPaths,
+    hiddenAgentsNow: hiddenAgentsResult.hiddenNow,
+    unhiddenAgentsNow: hiddenAgentsResult.unhiddenNow,
+    preservedUpstreamHiddenCount: hiddenAgentsResult.preservedUpstreamHiddenCount,
   };
 }
 
 /**
- * Remove the Antigravity skill-shelf plugin directory.
+ * Remove the Antigravity skill-shelf plugin directory and revert any managed
+ * `disable-model-invocation: true` flags written to ~/.agents/skills.
  * @param {object} env
  * @param {object} [options]
  * @returns {object}
@@ -667,7 +882,21 @@ export function restoreAntigravity(env, options = {}) {
   if (existed && !options.dryRun) {
     fs.rmSync(env.antigravityPluginDir, { recursive: true, force: true });
   }
-  return { host: 'antigravity', removedPluginDir: existed ? env.antigravityPluginDir : null };
+  const managedHiddenPaths = Array.isArray(options.antigravityHiddenAgentsPaths)
+    ? options.antigravityHiddenAgentsPaths
+    : [];
+  const restoredAgentsFrontmatter = [];
+  for (const mdPath of managedHiddenPaths) {
+    const res = setDisableModelInvocation(mdPath, false, { dryRun: options.dryRun });
+    if (res.changed) {
+      restoredAgentsFrontmatter.push(mdPath);
+    }
+  }
+  return {
+    host: 'antigravity',
+    removedPluginDir: existed ? env.antigravityPluginDir : null,
+    restoredAgentsFrontmatter,
+  };
 }
 
 /**
@@ -860,7 +1089,18 @@ export function runDoctorChecks(env) {
       detail:
         fmErrors.length > 0
           ? `Frontmatter issues: ${fmErrors.join('; ')}`
-          : `plugin.json=${manifestOk}, rule=${ruleOk}, all copied skills valid`,
+          : `plugin.json=${manifestOk}, rule=${ruleOk}, hideAgents=${Boolean(cfg?.antigravityHideAgents)}, all copied skills valid`,
+    });
+
+    const agBudget = auditAntigravityBudget(env);
+    const budgetHint =
+      agBudget.overWarningThreshold && !cfg?.antigravityHideAgents && agBudget.activeAgentsSkillsCount > 30
+        ? ' (consider `apply --antigravity-hide-agents` to hide non-core ~/.agents/skills)'
+        : '';
+    checks.push({
+      name: 'antigravity-budget',
+      ok: !agBudget.overBudget,
+      detail: `${agBudget.totalActiveSkillsCount} active skills (agents=${agBudget.activeAgentsSkillsCount}, plugins=${agBudget.activePluginSkillsCount}, disabledPluginsSkipped=${agBudget.disabledPluginsSkippedCount}), ~${agBudget.estimatedTokens}/${agBudget.budgetTokens} tokens (${agBudget.budgetUsagePercent}%)${budgetHint}`,
     });
   }
 

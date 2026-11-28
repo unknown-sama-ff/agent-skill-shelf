@@ -57,7 +57,7 @@ Your agent will run a read-only `audit` first, present the numbers and suggested
 | Host | How `apply` Works | How `restore` Works |
 | --- | --- | --- |
 | **Codex** | Writes a managed `# AGENT_SKILL_SHELF_START` block to `~/.codex/config.toml` (`max_context_tokens = 8000` within Codex's 10,000 cap + `enabled = false` for Shelf & shadowed duplicates, self-healing stray UI-written rules) + routing rule in `~/.codex/AGENTS.md` | Strips only the managed blocks; leaves all custom settings & skills intact |
-| **Antigravity** | Creates an isolated plugin at `~/.gemini/config/plugins/skill-shelf/` with Core skill copies (auto-fixing missing frontmatter without touching originals) + `always_on` routing rule | Deletes only the `skill-shelf` plugin directory |
+| **Antigravity** | Creates an isolated plugin at `~/.gemini/config/plugins/skill-shelf/` with Core skill copies (skipping enabled-plugin collisions while ignoring `enabled: false` plugins) + `always_on` routing rule; optional `--antigravity-hide-agents` hides non-core `~/.agents/skills` via reversible `disable-model-invocation: true` to stay within Antigravity's 20,000-token extensions cap | Deletes the `skill-shelf` plugin directory and reverts any managed `disable-model-invocation: true` flags (preserving upstream `user-only` skills) |
 | **Claude Code** | Appends a managed `<!-- AGENT_SKILL_SHELF_START -->` routing rule to `~/.claude/CLAUDE.md`; tracks only skills explicitly copied via `enable` | Removes the managed block from `CLAUDE.md` and only copies created by `skill-shelf` |
 
 ---
@@ -80,9 +80,9 @@ node bin/skill-shelf.mjs audit
 # 2. Preview deployment without writing anything
 node bin/skill-shelf.mjs apply --dry-run
 
-# 3. Deploy with auto-selected Core (default max 30) or explicit list & Codex budget (default 8000, cap 10000)
+# 3. Deploy with auto-selected Core (default max 30) or explicit list & budgets
 node bin/skill-shelf.mjs apply --max-core 30 --codex-budget 8000
-node bin/skill-shelf.mjs apply --hosts codex,antigravity --core "api-design,python-testing"
+node bin/skill-shelf.mjs apply --hosts codex,antigravity --core "api-design,python-testing" --antigravity-hide-agents
 
 # 4. Incrementally sync newly installed skills into Shelf + Codex config (idempotent, safe for cron / Task Scheduler)
 node bin/skill-shelf.mjs sync
@@ -101,7 +101,7 @@ node bin/skill-shelf.mjs tags --export --out skills.json
 node bin/skill-shelf.mjs tags --set postgres-patterns "postgres,postgresql,数据库,迁移"
 node bin/skill-shelf.mjs tags --import tags.json
 
-# 8. Health check (including sync drift & Codex budget checks) & clean rollback
+# 8. Health check (Codex budget, Antigravity 20K extensions budget & sync drift) & clean rollback
 node bin/skill-shelf.mjs doctor
 node bin/skill-shelf.mjs restore --purge-home
 ```

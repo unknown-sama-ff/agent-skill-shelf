@@ -88,6 +88,7 @@ export function scanSkillSources(env, options = {}) {
               sha256: sha256Short(raw),
               hasFrontmatter: parsed.hasFrontmatter,
               validFrontmatter: parsed.valid,
+              disabledByFrontmatter: parsed.disabledByFrontmatter,
               issues: parsed.issues,
               catalogChars: ent.name.length + parsed.description.length + 12,
             };

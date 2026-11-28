@@ -472,4 +472,124 @@ describe('agent-skill-shelf end-to-end', () => {
     );
     assert.equal(fs.existsSync(shelfHome), false);
   });
+
+  it('10. Antigravity v0.3.0: disabled plugins ignored, 20K budget audited, opt-in --antigravity-hide-agents & reversible restore', () => {
+    const agRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-shelf-agy-v030-'));
+    try {
+      const agHome = path.join(agRoot, 'home');
+      const agShelf = path.join(agRoot, 'shelf');
+      const agentsSkills = path.join(agHome, '.agents', 'skills');
+      const geminiConfigDir = path.join(agHome, '.gemini', 'config');
+      const pluginsDir = path.join(geminiConfigDir, 'plugins');
+
+      // Core skill, non-core skill, and upstream user-only skill in ~/.agents/skills
+      writeSkill(
+        agentsSkills,
+        'core-shared',
+        '---\nname: core-shared\ndescription: Core skill kept visible in Antigravity.\n---\n'
+      );
+      writeSkill(
+        agentsSkills,
+        'heavy-shelf-skill',
+        '---\nname: heavy-shelf-skill\ndescription: Heavy infrequent skill moved to shelf.\n---\n'
+      );
+      writeSkill(
+        agentsSkills,
+        'upstream-user-only',
+        '---\ndisable-model-invocation: true\nname: upstream-user-only\ndescription: Already hidden upstream.\n---\n'
+      );
+
+      // A disabled plugin in config.json containing a same-name copy of core-shared
+      writeSkill(
+        path.join(pluginsDir, 'disabled-vendor', 'skills'),
+        'core-shared',
+        '---\nname: core-shared\ndescription: Disabled plugin copy should be ignored.\n---\n'
+      );
+      fs.writeFileSync(
+        path.join(pluginsDir, 'disabled-vendor', 'plugin.json'),
+        '{"name":"disabled-vendor"}\n',
+        'utf8'
+      );
+      // An enabled plugin
+      writeSkill(
+        path.join(pluginsDir, 'active-vendor', 'skills'),
+        'vendor-only',
+        '---\nname: vendor-only\ndescription: Active vendor skill.\n---\n'
+      );
+      fs.writeFileSync(
+        path.join(pluginsDir, 'active-vendor', 'plugin.json'),
+        '{"name":"active-vendor"}\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(geminiConfigDir, 'config.json'),
+        JSON.stringify({ plugins: { 'disabled-vendor': { enabled: false }, 'active-vendor': { enabled: true } } }, null, 2),
+        'utf8'
+      );
+
+      // 1. audit must report antigravityBudget and skip disabled-vendor
+      const auditRes = runCliCmd(['audit', '--json', '--user-home', agHome, '--shelf-home', agShelf]);
+      assert.equal(auditRes.status, 0, auditRes.stderr);
+      const auditData = JSON.parse(auditRes.stdout);
+      assert.ok(auditData.antigravityBudget);
+      assert.equal(auditData.antigravityBudget.budgetTokens, 20000);
+      assert.equal(auditData.antigravityBudget.disabledPluginsSkippedCount, 1);
+      // active agents = core-shared + heavy-shelf-skill (upstream-user-only already hidden)
+      assert.equal(auditData.antigravityBudget.activeAgentsSkillsCount, 2);
+      assert.equal(auditData.antigravityBudget.activePluginSkillsCount, 1);
+
+      // 2. apply --antigravity-hide-agents must NOT treat disabled-vendor's core-shared as collision,
+      //    must hide heavy-shelf-skill, and must NOT touch upstream-user-only
+      const applyRes = runCliCmd([
+        'apply', '--hosts', 'antigravity', '--core', 'core-shared', '--antigravity-hide-agents',
+        '--json', '--user-home', agHome, '--shelf-home', agShelf,
+      ]);
+      assert.equal(applyRes.status, 0, applyRes.stderr);
+      const applyData = JSON.parse(applyRes.stdout);
+      const agyRes = applyData.hostResults[0];
+      assert.deepEqual(agyRes.skippedCollisions, []);
+      assert.deepEqual(agyRes.syncedSkills, ['core-shared']);
+      assert.deepEqual(agyRes.hiddenAgentsNow, ['heavy-shelf-skill']);
+      assert.equal(agyRes.preservedUpstreamHiddenCount, 1);
+
+      const heavyMd = fs.readFileSync(path.join(agentsSkills, 'heavy-shelf-skill', 'SKILL.md'), 'utf8');
+      assert.ok(/^disable-model-invocation:\s*true$/m.test(heavyMd));
+      const coreMd = fs.readFileSync(path.join(agentsSkills, 'core-shared', 'SKILL.md'), 'utf8');
+      assert.equal(/^disable-model-invocation:\s*true$/m.test(coreMd), false);
+
+      // 3. Drop a new skill into ~/.agents/skills and run sync -> auto-hidden as shelf
+      writeSkill(
+        agentsSkills,
+        'newly-installed-agent-skill',
+        '---\nname: newly-installed-agent-skill\ndescription: Newly installed skill.\n---\n'
+      );
+      const syncRes = runCliCmd(['sync', '--json', '--user-home', agHome, '--shelf-home', agShelf]);
+      assert.equal(syncRes.status, 0, syncRes.stderr);
+      const newMd = fs.readFileSync(path.join(agentsSkills, 'newly-installed-agent-skill', 'SKILL.md'), 'utf8');
+      assert.ok(/^disable-model-invocation:\s*true$/m.test(newMd));
+
+      // 4. enable heavy-shelf-skill -> removes disable-model-invocation: true
+      const enRes = runCliCmd(['enable', 'heavy-shelf-skill', '--user-home', agHome, '--shelf-home', agShelf]);
+      assert.equal(enRes.status, 0, enRes.stderr);
+      const heavyAfterEnable = fs.readFileSync(path.join(agentsSkills, 'heavy-shelf-skill', 'SKILL.md'), 'utf8');
+      assert.equal(/^disable-model-invocation:\s*true$/m.test(heavyAfterEnable), false);
+
+      // 5. doctor passes and includes antigravity-budget check
+      const docRes = runCliCmd(['doctor', '--json', '--user-home', agHome, '--shelf-home', agShelf]);
+      assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
+      const docData = JSON.parse(docRes.stdout);
+      assert.equal(docData.ok, true);
+      assert.ok(docData.checks.some(c => c.name === 'antigravity-budget' && c.ok));
+
+      // 6. restore reverts managed flags (newly-installed-agent-skill) but keeps upstream-user-only hidden
+      const restoreRes = runCliCmd(['restore', '--purge-home', '--user-home', agHome, '--shelf-home', agShelf]);
+      assert.equal(restoreRes.status, 0, restoreRes.stderr);
+      const newAfterRestore = fs.readFileSync(path.join(agentsSkills, 'newly-installed-agent-skill', 'SKILL.md'), 'utf8');
+      assert.equal(/^disable-model-invocation:\s*true$/m.test(newAfterRestore), false);
+      const upstreamAfterRestore = fs.readFileSync(path.join(agentsSkills, 'upstream-user-only', 'SKILL.md'), 'utf8');
+      assert.ok(/^disable-model-invocation:\s*true$/m.test(upstreamAfterRestore));
+    } finally {
+      fs.rmSync(agRoot, { recursive: true, force: true });
+    }
+  });
 });

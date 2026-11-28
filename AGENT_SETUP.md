@@ -10,7 +10,7 @@ Follow this deterministic 5-step protocol strictly. **Never skip confirmation or
 1. **Zero network/telemetry at runtime**: `agent-skill-shelf` uses pure Node.js (`>=18`) standard libraries. Do not install npm packages.
 2. **Read-only audit first**: Always run `audit` before proposing any configuration changes.
 3. **Explicit user confirmation required**: Never run `apply` until the user approves the proposed Core skill list and target hosts.
-4. **Never delete or edit original `SKILL.md` files**: Skills moved to the On-Demand Shelf remain untouched in their original folders (`~/.codex/skills`, `~/.agents/skills`, `~/.claude/skills`).
+4. **Never delete original `SKILL.md` files**: Skills moved to the On-Demand Shelf remain in their original folders (`~/.codex/skills`, `~/.agents/skills`, `~/.claude/skills`). By default, source files are never modified; only if the user explicitly opts into `--antigravity-hide-agents` will `disable-model-invocation: true` be added to non-core `~/.agents/skills/*/SKILL.md` (tracked in `config.json` and cleanly reverted by `restore`, while preserving upstream `user-only` skills).
 5. **Reversible by design**: Only marked blocks (`AGENT_SKILL_SHELF_START` / `AGENT_SKILL_SHELF_END`) or a standalone Antigravity plugin folder (`skill-shelf`) are written, with automatic pre-write backups under `~/.agent-skill-shelf/backups/`.
 
 ---
@@ -38,7 +38,7 @@ node "<REPO_DIR>/bin/skill-shelf.mjs" audit --json
 Inspect the output and summarize to the user:
 - **Detected hosts**: Codex (`~/.codex`), Antigravity (`~/.gemini/config`), Claude Code (`~/.claude`), shared `~/.agents/skills`.
 - **Skill inventory**: total entries, unique skills, shadowed duplicates, and any frontmatter issues.
-- **Estimated prompt reduction**: raw catalog chars/tokens vs. suggested Core set (`suggestedCoreSkills`).
+- **Estimated prompt reduction**: raw catalog chars/tokens vs. suggested Core set (`suggestedCoreSkills`), plus `antigravityBudget` (active skills across `~/.agents/skills` and enabled plugins vs. Antigravity's 20,000-token extensions cap).
 
 ---
 
@@ -47,7 +47,8 @@ Inspect the output and summarize to the user:
 Present the audit summary and ask the user **once**:
 1. Which target hosts to configure (`codex`, `antigravity`, `claude`, or all detected).
 2. Whether to accept `suggestedCoreSkills` (default up to 30) or customize the Core list (e.g., adding/removing specific skills the user uses every day).
-3. Whether to proceed with **Step 4 (Optional Bilingual Tag Enrichment)** after `apply`.
+3. If Antigravity is detected and `antigravityBudget.overWarningThreshold` is true (or `~/.agents/skills` has many non-core skills), ask whether to pass `--antigravity-hide-agents` to hide non-core `~/.agents/skills` via reversible `disable-model-invocation: true`.
+4. Whether to proceed with **Step 4 (Optional Bilingual Tag Enrichment)** after `apply`.
 
 **Wait for user confirmation before proceeding.**
 

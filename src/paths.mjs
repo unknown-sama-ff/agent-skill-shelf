@@ -65,6 +65,7 @@ export function resolveEnvironment(options = {}) {
     codexConfigPath: path.join(codexHome, 'config.toml'),
     codexAgentsMdPath: path.join(codexHome, 'AGENTS.md'),
     claudeMdPath: path.join(claudeHome, 'CLAUDE.md'),
+    antigravityConfigPath: path.join(geminiConfigHome, 'config.json'),
     antigravityPluginsDir,
     antigravityPluginDir,
     runtimeDir,

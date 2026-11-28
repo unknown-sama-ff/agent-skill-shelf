@@ -50,6 +50,7 @@ export function parseSkillMarkdown(source, fallbackName) {
     return {
       hasFrontmatter: false,
       valid: false,
+      disabledByFrontmatter: false,
       name: fallbackName,
       description,
       front: '',
@@ -85,9 +86,12 @@ export function parseSkillMarkdown(source, fallbackName) {
     description = extractFallbackDescription(body, fallbackName);
   }
 
+  const disabledByFrontmatter = /^disable-model-invocation:\s*true\s*$/m.test(front);
+
   return {
     hasFrontmatter: true,
     valid: issues.length === 0,
+    disabledByFrontmatter,
     name: rawName || fallbackName,
     description,
     front,
@@ -149,4 +153,48 @@ export function normalizeSkillFile(destSkillDir, skillName) {
   const normalized = `---\n${updatedFront.trimEnd()}\n---\n${parsed.body}`;
   fs.writeFileSync(mdPath, normalized, 'utf8');
   return { modified: true, reason: parsed.issues.join(', ') };
+}
+
+/**
+ * Add or remove `disable-model-invocation: true` in a SKILL.md YAML frontmatter block.
+ * Preserves UTF-8 BOM and existing line endings; skips files without YAML frontmatter.
+ * @param {string} mdPath
+ * @param {boolean} shouldDisable
+ * @param {{ dryRun?: boolean }} [options]
+ * @returns {{ changed: boolean, hadFlag: boolean, skipped?: string }}
+ */
+export function setDisableModelInvocation(mdPath, shouldDisable, options = {}) {
+  if (!fs.existsSync(mdPath)) {
+    return { changed: false, hadFlag: false, skipped: 'missing_file' };
+  }
+  const raw = fs.readFileSync(mdPath, 'utf8');
+  const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const body = bom ? raw.slice(1) : raw;
+  const eol = body.includes('\r\n') ? '\r\n' : '\n';
+  const fmMatch = body.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fmMatch) {
+    return { changed: false, hadFlag: false, skipped: 'no_frontmatter' };
+  }
+
+  const front = fmMatch[1];
+  const flagRe = /^disable-model-invocation:\s*true\s*$/m;
+  const hadFlag = flagRe.test(front);
+
+  let nextFront = front;
+  if (shouldDisable && !hadFlag) {
+    nextFront = `disable-model-invocation: true${eol}${front}`;
+  } else if (!shouldDisable && hadFlag) {
+    nextFront = front
+      .split(/\r?\n/)
+      .filter(line => !/^disable-model-invocation:\s*true\s*$/.test(line))
+      .join(eol);
+  } else {
+    return { changed: false, hadFlag };
+  }
+
+  if (!options.dryRun) {
+    const rest = body.slice(fmMatch[0].length);
+    fs.writeFileSync(mdPath, `${bom}---${eol}${nextFront}${eol}---${rest}`, 'utf8');
+  }
+  return { changed: true, hadFlag };
 }

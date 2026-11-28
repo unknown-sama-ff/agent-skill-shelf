@@ -4,6 +4,7 @@ import {
   applyAntigravity,
   applyClaude,
   applyCodex,
+  auditAntigravityBudget,
   DEFAULT_CODEX_BUDGET,
   installRuntime,
   loadShelfConfig,
@@ -46,7 +47,8 @@ function parseArgs(argv) {
       arg === '--purge-home' ||
       arg === '--export' ||
       arg === '--no-sync' ||
-      arg === '--check'
+      arg === '--check' ||
+      arg === '--antigravity-hide-agents'
     ) {
       flags[arg.slice(2)] = true;
     } else if (arg.startsWith('--') && i + 1 < argv.length) {
@@ -95,6 +97,7 @@ Common Options:
   --core-file <path>         File containing Core skill names (one per line or JSON array)
   --max-core <n>             Max auto-selected Core skills when --core is omitted (default: 30)
   --codex-budget <n>         Codex [skills].max_context_tokens (default: 8000, max: 10000)
+  --antigravity-hide-agents  Opt-in: write disable-model-invocation: true to non-core ~/.agents/skills (reversible via restore)
   --no-sync                  Skip automatic incremental sync before find
   --check                    With sync: dry-run and exit 1 if catalog or config drift is detected
   --quiet, -q                Suppress routine sync output
@@ -166,6 +169,11 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
 
   let claudeManagedCopies = prevConfig?.claudeManagedCopies || [];
   const prevManagedKey = JSON.stringify([...claudeManagedCopies].sort());
+  const antigravityHideAgents =
+    options.antigravityHideAgents !== undefined
+      ? Boolean(options.antigravityHideAgents)
+      : Boolean(prevConfig?.antigravityHideAgents);
+  let antigravityHiddenAgentsPaths = prevConfig?.antigravityHiddenAgentsPaths || [];
   const hostResults = [];
 
   for (const host of hosts) {
@@ -174,7 +182,13 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
         applyCodex(env, scanResult, coreSet, { ...options, backupDir, codexBudget })
       );
     } else if (host === 'antigravity') {
-      hostResults.push(applyAntigravity(env, scanResult, coreSet, options));
+      const res = applyAntigravity(env, scanResult, coreSet, {
+        ...options,
+        antigravityHideAgents,
+        antigravityHiddenAgentsPaths,
+      });
+      antigravityHiddenAgentsPaths = res.antigravityHiddenAgentsPaths || [];
+      hostResults.push(res);
     } else if (host === 'claude') {
       const res = applyClaude(env, scanResult, coreSet, {
         ...options,
@@ -194,11 +208,13 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
   }
 
   const nextConfig = {
-    version: 2,
+    version: 3,
     hosts,
     coreSkills: [...coreSet].sort(),
     codexBudget,
     claudeManagedCopies,
+    antigravityHideAgents,
+    antigravityHiddenAgentsPaths,
     updatedAt: new Date().toISOString(),
   };
 
@@ -234,6 +250,8 @@ function cmdAudit(env, flags) {
       ? Math.round(((scan.totalRawChars - coreChars) / scan.totalRawChars) * 100)
       : 0;
 
+  const antigravityBudget = detected.antigravity ? auditAntigravityBudget(env, scan) : null;
+
   const report = {
     userHome: env.userHome,
     shelfHome: env.shelfHome,
@@ -253,6 +271,7 @@ function cmdAudit(env, flags) {
     estimatedCorePromptChars: coreChars,
     estimatedCoreTokens: Math.ceil(coreChars / 4),
     estimatedReductionPercent: savedCharsPct,
+    antigravityBudget,
   };
 
   if (flags.json) {
@@ -269,6 +288,21 @@ function cmdAudit(env, flags) {
   console.log(
     `Prompt catalog : ~${scan.totalRawChars} chars raw -> ~${coreChars} chars with ${suggestedCore.length} Core skills (${savedCharsPct}% reduction)`
   );
+  if (antigravityBudget) {
+    console.log(
+      `Antigravity    : ${antigravityBudget.totalActiveSkillsCount} active skills (agents=${antigravityBudget.activeAgentsSkillsCount}, plugins=${antigravityBudget.activePluginSkillsCount}, disabledPluginsSkipped=${antigravityBudget.disabledPluginsSkippedCount}), ~${antigravityBudget.estimatedTokens}/${antigravityBudget.budgetTokens} tokens (${antigravityBudget.budgetUsagePercent}%)`
+    );
+    if (antigravityBudget.crossSourceCollisions.length > 0) {
+      console.log(
+        `AGY collisions : ${antigravityBudget.crossSourceCollisions.join(', ')}`
+      );
+    }
+    if (antigravityBudget.overWarningThreshold) {
+      console.log(
+        `AGY warning    : Skill catalog is >=75% of the 20,000-token extensions cap; consider "apply --antigravity-hide-agents".`
+      );
+    }
+  }
   if (scan.duplicates.length > 0) {
     console.log(`Duplicates     : ${scan.duplicates.map(d => d.name).join(', ')}`);
   }
@@ -289,6 +323,7 @@ function cmdApply(env, flags) {
   const result = syncHostsAndCatalog(env, scan, hosts, coreSkills, {
     dryRun: Boolean(flags['dry-run']),
     codexBudget: flags['codex-budget'],
+    antigravityHideAgents: flags['antigravity-hide-agents'] ? true : undefined,
   });
 
   if (flags.json) {
@@ -548,8 +583,14 @@ function cmdRestore(env, flags) {
 
   for (const host of hosts) {
     if (host === 'codex') results.push(restoreCodex(env, { dryRun }));
-    else if (host === 'antigravity') results.push(restoreAntigravity(env, { dryRun }));
-    else if (host === 'claude') {
+    else if (host === 'antigravity') {
+      results.push(
+        restoreAntigravity(env, {
+          dryRun,
+          antigravityHiddenAgentsPaths: cfg?.antigravityHiddenAgentsPaths || [],
+        })
+      );
+    } else if (host === 'claude') {
       results.push(restoreClaude(env, cfg?.claudeManagedCopies || [], { dryRun }));
     }
   }
