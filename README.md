@@ -127,3 +127,16 @@ All end-to-end tests run inside isolated temporary directories via `--user-home`
 ## License
 
 [MIT](./LICENSE)
+
+## Optional prompt routing (v0.4.0)
+
+After `apply`, register **one** command in your host's hook settings. Replace the runtime path with its absolute path. Use `--shelf-home` for a custom shelf.
+
+| Event | Command |
+| --- | --- |
+| Claude Code or Codex UserPromptSubmit | `node "<runtime>/bin/skill-shelf.mjs" route --host claude` (use `codex` for Codex) |
+| Antigravity first invocation | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity` |
+
+The hook reads one JSON payload from stdin and returns JSON on stdout. It suggests up to three Shelf paths using skill names, English keywords and local tags. Add tags such as `数据库` for Chinese prompts. Only configure trusted skill sources. The hook never executes skills, syncs the catalog or edits host settings. Run `sync` after installs. To disable routing, remove the hook before deleting the runtime.
+
+With a session ID, `route-state.json` keeps hashes of sessions and suggested names for up to 128 sessions. Explicit names such as `$db-plan` can repeat. No prompts are saved by the router. Without a session ID, suggestions are stateless.

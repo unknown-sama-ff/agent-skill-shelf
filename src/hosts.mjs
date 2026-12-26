@@ -800,7 +800,7 @@ export function applyAntigravity(env, scanResult, coreSet, options = {}) {
     const pluginJson = {
       name: 'skill-shelf',
       displayName: 'Agent Skill Shelf',
-      version: '0.3.0',
+      version: '0.4.0',
       description: 'Tiered Core skills plus fast local routing and auto-sync for the On-Demand Skill Shelf.',
     };
     fs.writeFileSync(

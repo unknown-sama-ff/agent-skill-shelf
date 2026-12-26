@@ -127,3 +127,16 @@ npm test
 ## 开源协议
 
 [MIT](./LICENSE)
+
+## 可选的提示词路由（v0.4.0）
+
+执行 `apply` 后，在宿主的钩子设置中选用一条命令。请将 `<runtime>` 换成运行目录的绝对路径。自定义库位置可追加 `--shelf-home` 参数。
+
+| 触发时机 | 命令 |
+| --- | --- |
+| Claude Code 或 Codex 的 UserPromptSubmit | `node "<runtime>/bin/skill-shelf.mjs" route --host claude`（Codex 请将末尾参数改为 `codex`） |
+| Antigravity 每轮首次调用 | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity` |
+
+钩子从标准输入读取一份 JSON，向标准输出返回 JSON。它根据技能名、英文关键词和本地标签推荐最多三个按需技能路径。中文任务可提前加上“数据库”等标签。请只接入可信技能源。钩子不会执行技能、同步索引或修改宿主配置。安装新技能后请运行 `sync`，卸载运行目录前请先移除钩子。
+
+有会话标识时，`route-state.json` 仅保存最近最多 128 个会话及推荐技能名的哈希值。明确点名（如 `$db-plan`）可重复推荐。路由器不保存提示词，没有会话标识时不做跨轮去重。

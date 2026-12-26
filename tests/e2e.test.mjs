@@ -593,3 +593,36 @@ describe('agent-skill-shelf end-to-end', () => {
     }
   });
 });
+
+it('routes cached Shelf skills privately across host hook formats', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'route-test-'));
+  try {
+    const invoke = (payload, host = 'claude') => {
+      const res = spawnSync(process.execPath, [CLI_PATH, 'route', '--host', host, '--shelf-home', home], {
+        input: typeof payload === 'string' ? payload : JSON.stringify(payload), encoding: 'utf8', windowsHide: true,
+      });
+      assert.equal(res.status, 0, res.stderr);
+      return JSON.parse(res.stdout);
+    };
+    const rows = ['db-plan', 'db-review', 'db-audit', 'db-tuning', 'db-active'].map(name => ({
+      name, tier: name === 'db-active' ? 'core' : 'shelf', tags: ['数据库'],
+      path: path.join(writeSkill(home, name, 'private body'), 'SKILL.md'),
+    }));
+    fs.writeFileSync(path.join(home, 'catalog.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'));
+    const payload = { prompt: '检查数据库', session_id: 'private-id' };
+    const context = invoke(payload).hookSpecificOutput.additionalContext;
+    assert.equal(context.match(/SKILL\.md"/g).length, 3);
+    assert.doesNotMatch(context, /private body|db-active/);
+    assert.deepEqual(invoke(payload), { continue: true });
+    assert.match(invoke({ ...payload, prompt: '$db-plan' }).hookSpecificOutput.additionalContext, /db-plan/);
+    assert.equal(invoke(payload, 'codex').hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+    assert.doesNotMatch(fs.readFileSync(path.join(home, 'route-state.json'), 'utf8'), /private-id|数据库|db-plan/);
+    const ag = { lastUserInput: 'db-review' };
+    assert.ok(invoke(ag, 'antigravity').injectSteps);
+    assert.deepEqual(invoke({ ...ag, invocationNum: 1 }, 'antigravity'), {});
+    assert.deepEqual(invoke('{'), { continue: true });
+    assert.deepEqual(invoke({ prompt: '继续' }), { continue: true });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

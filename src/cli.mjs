@@ -86,6 +86,7 @@ Commands:
   list                       Show Core and Shelf counts and skill names
   tags --export | --import   Export skill metadata or import bilingual search tags JSON
   tags --set <name> <t1,t2>  Set comma-separated search tags for a skill
+  route --host <host>        Suggest Shelf skills from stdin hook JSON (codex|claude|antigravity)
   doctor                     Verify runtime, catalog, sync drift, and host integrations
   restore                    Remove managed host blocks/plugins and restore original configs
 
@@ -640,6 +641,8 @@ export function runCli(argv) {
   });
 
   switch (command) {
+    case 'route':
+      return import('./route.mjs').then(({ runRoute }) => runRoute(env, flags.host));
     case 'audit':
       cmdAudit(env, flags);
       break;
