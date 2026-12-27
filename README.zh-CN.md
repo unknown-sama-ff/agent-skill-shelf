@@ -128,7 +128,9 @@ npm test
 
 [MIT](./LICENSE)
 
-## 可选的提示词路由（v0.4.0）
+## 可选的提示词路由（v0.4.0+）
+
+> **v0.4.1**：修复 `route` 在状态/frontmatter 漂移时的盲区（兼容 `hidden: true` 兜底），修复 Antigravity `enable` 时先复制再清 flag 导致插件内副本仍被隐藏的 bug，兼容带引号/注释的 YAML 隐藏标记，新增纯本地可选 `<shelfHome>/route-rules.json`，并增强 `doctor` 与 `sync --check` 自检。
 
 执行 `apply` 后，在宿主的钩子设置中选用一条命令。请将 `<runtime>` 换成运行目录的绝对路径。自定义库位置可追加 `--shelf-home` 参数。
 
@@ -137,6 +139,16 @@ npm test
 | Claude Code 或 Codex 的 UserPromptSubmit | `node "<runtime>/bin/skill-shelf.mjs" route --host claude`（Codex 请将末尾参数改为 `codex`） |
 | Antigravity 每轮首次调用 | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity` |
 
-钩子从标准输入读取一份 JSON，向标准输出返回 JSON。它根据技能名、英文关键词和本地标签推荐最多三个按需技能路径。中文任务可提前加上“数据库”等标签。请只接入可信技能源。钩子不会执行技能、同步索引或修改宿主配置。安装新技能后请运行 `sync`，卸载运行目录前请先移除钩子。
+钩子从标准输入读取一份 JSON，向标准输出返回 JSON。它根据技能名（兼容非 ASCII 名称）、英文关键词、本地标签，以及可选的 `<shelfHome>/route-rules.json` 自定义正则规则推荐最多三个按需技能路径：
+
+```json
+{
+  "rules": [
+    { "id": "db-zh", "pattern": "(database|数据库)", "skills": ["example-db-skill"] }
+  ]
+}
+```
+
+中文或非英文任务可提前补充标签（如“数据库”）或在本地 `route-rules.json` 配置意图规则（该文件仅存本地，不随仓库分发）。索引现已记录 `hidden` 状态（兼容带引号/注释的 `disable-model-invocation: true`），即使发生状态与 frontmatter 漂移，`route` 仍可兜底召回被隐藏的技能；`doctor`（新增 `catalog-integrity`、`route-rules` 检查与 Core 副本隐藏冲突检测）及 `sync --check` 会主动报告漂移、失效路径与上游隐藏冲突。请只接入可信技能源。钩子不会执行技能、同步索引或修改宿主配置。安装新技能后请运行 `sync`，卸载运行目录前请先移除钩子。
 
 有会话标识时，`route-state.json` 仅保存最近最多 128 个会话及推荐技能名的哈希值。明确点名（如 `$db-plan`）可重复推荐。路由器不保存提示词，没有会话标识时不做跨轮去重。

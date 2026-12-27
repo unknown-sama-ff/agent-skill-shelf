@@ -125,6 +125,9 @@ export function buildCatalogRows(scanResult, coreSet, existingRows = [], options
 
   const nowIso = options.nowIso || new Date().toISOString();
   const markNewOrigin = options.origin || null;
+  const managedHiddenSet = new Set(
+    (options.managedHiddenPaths || []).map(p => normPath(p))
+  );
 
   return scanResult.entries.map(entry => {
     const owner = scanResult.unique.get(entry.name);
@@ -134,6 +137,8 @@ export function buildCatalogRows(scanResult, coreSet, existingRows = [], options
       prev && Array.isArray(prev.tags) && prev.tags.length > 0
         ? normalizeTags(prev.tags)
         : tagsByName.get(entry.name) || [];
+    const hidden = Boolean(entry.disabledByFrontmatter);
+    const upstreamHidden = hidden && !managedHiddenSet.has(entry.normPath);
 
     const row = {
       name: entry.name,
@@ -141,9 +146,14 @@ export function buildCatalogRows(scanResult, coreSet, existingRows = [], options
       source: entry.source,
       path: toPosix(entry.path),
       sha256: entry.sha256 || '',
+      hidden,
       description: entry.description,
       tags,
     };
+
+    if (upstreamHidden) {
+      row.upstreamHidden = true;
+    }
 
     if (prev?.addedAt) {
       if (prev.origin) row.origin = prev.origin;

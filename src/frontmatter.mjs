@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+const DISABLE_FLAG_RE = /^disable-model-invocation:\s*(?:'true'|"true"|true)(?:\s+#.*)?\s*$/im;
+const DISABLE_FLAG_LINE_RE = /^disable-model-invocation:\s*(?:'true'|"true"|true)(?:\s+#.*)?\s*$/i;
+
 /**
  * Strip matching surrounding single or double quotes from a YAML scalar string.
  * @param {string} value
@@ -86,7 +89,7 @@ export function parseSkillMarkdown(source, fallbackName) {
     description = extractFallbackDescription(body, fallbackName);
   }
 
-  const disabledByFrontmatter = /^disable-model-invocation:\s*true\s*$/m.test(front);
+  const disabledByFrontmatter = DISABLE_FLAG_RE.test(front);
 
   return {
     hasFrontmatter: true,
@@ -177,8 +180,7 @@ export function setDisableModelInvocation(mdPath, shouldDisable, options = {}) {
   }
 
   const front = fmMatch[1];
-  const flagRe = /^disable-model-invocation:\s*true\s*$/m;
-  const hadFlag = flagRe.test(front);
+  const hadFlag = DISABLE_FLAG_RE.test(front);
 
   let nextFront = front;
   if (shouldDisable && !hadFlag) {
@@ -186,7 +188,7 @@ export function setDisableModelInvocation(mdPath, shouldDisable, options = {}) {
   } else if (!shouldDisable && hadFlag) {
     nextFront = front
       .split(/\r?\n/)
-      .filter(line => !/^disable-model-invocation:\s*true\s*$/.test(line))
+      .filter(line => !DISABLE_FLAG_LINE_RE.test(line))
       .join(eol);
   } else {
     return { changed: false, hadFlag };

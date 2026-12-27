@@ -626,3 +626,132 @@ it('routes cached Shelf skills privately across host hook formats', () => {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+it('handles hidden-flag drift, non-ASCII names, and local route-rules.json without leaking state', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'route-drift-test-'));
+  try {
+    const invoke = (payload, host = 'antigravity') => {
+      const res = spawnSync(process.execPath, [CLI_PATH, 'route', '--host', host, '--shelf-home', home], {
+        input: typeof payload === 'string' ? payload : JSON.stringify(payload), encoding: 'utf8', windowsHide: true,
+      });
+      assert.equal(res.status, 0, res.stderr);
+      return JSON.parse(res.stdout);
+    };
+    const driftPath = path.join(writeSkill(home, 'drift-hidden-core', '---\ndisable-model-invocation: true\n---\n'), 'SKILL.md');
+    const visiblePath = path.join(writeSkill(home, 'visible-core', '---\nname: visible-core\n---\n'), 'SKILL.md');
+    const zhPath = path.join(writeSkill(home, 'zh-skill-dir', '---\nname: 示例绘图技能\n---\n'), 'SKILL.md');
+    const rows = [
+      { name: 'drift-hidden-core', tier: 'core', hidden: true, source: 'agents', path: driftPath, description: 'Drifted hidden skill.' },
+      { name: 'visible-core', tier: 'core', hidden: false, source: 'agents', path: visiblePath, description: 'Visible core skill.' },
+      { name: '示例绘图技能', tier: 'shelf', hidden: true, source: 'agents', path: zhPath, description: 'Example non-ASCII skill.' },
+      { name: 'stale-skill', tier: 'shelf', hidden: true, stale: true, source: 'agents', path: driftPath, description: 'Stale row.' },
+    ];
+    fs.writeFileSync(path.join(home, 'catalog.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    fs.writeFileSync(path.join(home, 'route-rules.json'), JSON.stringify({
+      rules: [
+        { id: 'example-zh', pattern: '示例关键词', skills: ['drift-hidden-core'] },
+        { id: 'bad-regex', pattern: '([unclosed', skills: ['visible-core'] },
+      ],
+    }), 'utf8');
+
+    // Drifted Core skill with hidden:true MUST still be routed (via local route-rules.json)
+    const driftHit = invoke({ lastUserInput: '请帮我处理示例关键词任务', conversationId: 's-1' });
+    assert.match(driftHit.injectSteps[0].systemMessage.systemMessage, /drift-hidden-core/);
+    assert.doesNotMatch(driftHit.injectSteps[0].systemMessage.systemMessage, /visible-core|stale-skill/);
+
+    // Explicit mention of visible Core skill MUST NOT trigger router
+    assert.deepEqual(invoke({ lastUserInput: 'visible-core', conversationId: 's-2' }), {});
+
+    // Non-ASCII skill name is explicitly routable
+    const zhHit = invoke({ lastUserInput: '请使用示例绘图技能', conversationId: 's-3' });
+    assert.match(zhHit.injectSteps[0].systemMessage.systemMessage, /示例绘图技能/);
+
+    // route-state.json must only contain hashes, never raw prompt/session/skill names
+    const stateText = fs.readFileSync(path.join(home, 'route-state.json'), 'utf8');
+    assert.doesNotMatch(stateText, /示例关键词|drift-hidden-core|示例绘图技能|s-1|s-3/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it('detects quoted disable-model-invocation, upstream-hidden Core conflicts, catalog drift, and invalid route rules in doctor/sync', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shelf-drift-doctor-'));
+  try {
+    const userHome = path.join(root, 'home');
+    const shelfHome = path.join(root, 'shelf');
+    const agentsSkills = path.join(userHome, '.agents', 'skills');
+    fs.mkdirSync(path.join(userHome, '.gemini', 'config', 'plugins'), { recursive: true });
+
+    // Skill with quoted + inline-comment disable-model-invocation: "true" # upstream
+    writeSkill(
+      agentsSkills,
+      'upstream-quoted',
+      '---\nname: upstream-quoted\ndisable-model-invocation: "true" # upstream only\ndescription: Upstream user-only skill.\n---\n'
+    );
+    writeSkill(
+      agentsSkills,
+      'healthy-core',
+      '---\nname: healthy-core\ndescription: Healthy visible core skill.\n---\n'
+    );
+
+    const auditRes = runCliCmd(['audit', '--json', '--user-home', userHome, '--shelf-home', shelfHome]);
+    assert.equal(auditRes.status, 0, auditRes.stderr);
+    const audit = JSON.parse(auditRes.stdout);
+    assert.equal(audit.upstreamHiddenCount, 1);
+    assert.deepEqual(audit.upstreamHiddenSkills, ['upstream-quoted']);
+
+    // Intentionally put upstream-quoted into Core to simulate hidden-flag drift
+    const applyRes = runCliCmd([
+      'apply', '--hosts', 'antigravity', '--core', 'upstream-quoted,healthy-core',
+      '--antigravity-hide-agents', '--json', '--user-home', userHome, '--shelf-home', shelfHome,
+    ]);
+    assert.equal(applyRes.status, 0, applyRes.stderr);
+    const applyData = JSON.parse(applyRes.stdout);
+    assert.deepEqual(applyData.hostResults[0].upstreamHiddenCoreConflicts, ['upstream-quoted']);
+
+    // catalog.jsonl must record hidden:true & upstreamHidden:true
+    const catLines = fs.readFileSync(path.join(shelfHome, 'catalog.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+    const upRow = catLines.find(r => r.name === 'upstream-quoted');
+    assert.equal(upRow.hidden, true);
+    assert.equal(upRow.upstreamHidden, true);
+
+    // sync --check must exit 1 due to hiddenDrift (core_but_hidden)
+    const checkRes = runCliCmd(['sync', '--check', '--user-home', userHome, '--shelf-home', shelfHome]);
+    assert.equal(checkRes.status, 1);
+
+    // Add invalid route-rules.json and verify doctor catches catalog-integrity, host-antigravity, and route-rules
+    fs.writeFileSync(path.join(shelfHome, 'route-rules.json'), JSON.stringify({
+      rules: [{ id: 'broken', pattern: '[invalid', skills: ['nonexistent-skill'] }],
+    }), 'utf8');
+    const docBad = runCliCmd(['doctor', '--json', '--user-home', userHome, '--shelf-home', shelfHome]);
+    assert.equal(docBad.status, 1);
+    const badReport = JSON.parse(docBad.stdout);
+    assert.equal(badReport.checks.find(c => c.name === 'catalog-integrity').ok, false);
+    assert.equal(badReport.checks.find(c => c.name === 'host-antigravity').ok, false);
+    assert.equal(badReport.checks.find(c => c.name === 'route-rules').ok, false);
+
+    // Fix config (move upstream-quoted out of Core) and fix route-rules.json -> doctor exits 0
+    const fixApply = runCliCmd([
+      'apply', '--hosts', 'antigravity', '--core', 'healthy-core',
+      '--antigravity-hide-agents', '--user-home', userHome, '--shelf-home', shelfHome,
+    ]);
+    assert.equal(fixApply.status, 0, fixApply.stderr);
+    fs.writeFileSync(path.join(shelfHome, 'route-rules.json'), JSON.stringify({
+      rules: [{ id: 'ok-rule', pattern: 'upstream', skills: ['upstream-quoted'] }],
+    }), 'utf8');
+    const docOk = runCliCmd(['doctor', '--json', '--user-home', userHome, '--shelf-home', shelfHome]);
+    assert.equal(docOk.status, 0, docOk.stdout + docOk.stderr);
+    const okReport = JSON.parse(docOk.stdout);
+    assert.equal(okReport.ok, true);
+    assert.equal(okReport.checks.find(c => c.name === 'catalog-integrity').ok, true);
+    assert.equal(okReport.checks.find(c => c.name === 'route-rules').ok, true);
+
+    // Upstream quoted flag must NEVER have been stripped by apply or restore
+    const restoreRes = runCliCmd(['restore', '--purge-home', '--user-home', userHome, '--shelf-home', shelfHome]);
+    assert.equal(restoreRes.status, 0, restoreRes.stderr);
+    const afterRestore = fs.readFileSync(path.join(agentsSkills, 'upstream-quoted', 'SKILL.md'), 'utf8');
+    assert.match(afterRestore, /disable-model-invocation:\s*"true"\s*# upstream only/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

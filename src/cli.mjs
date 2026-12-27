@@ -158,7 +158,10 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
     DEFAULT_CODEX_BUDGET
   );
   const existingCatalog = loadCatalog(env.shelfHome);
-  const catalogRows = buildCatalogRows(scanResult, coreSet, existingCatalog);
+  const prevManagedHiddenPaths = prevConfig?.antigravityHiddenAgentsPaths || [];
+  let catalogRows = buildCatalogRows(scanResult, coreSet, existingCatalog, {
+    managedHiddenPaths: prevManagedHiddenPaths,
+  });
 
   let backupDir = null;
   if (!options.dryRun) {
@@ -174,7 +177,8 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
     options.antigravityHideAgents !== undefined
       ? Boolean(options.antigravityHideAgents)
       : Boolean(prevConfig?.antigravityHideAgents);
-  let antigravityHiddenAgentsPaths = prevConfig?.antigravityHiddenAgentsPaths || [];
+  let antigravityHiddenAgentsPaths = prevManagedHiddenPaths;
+  const prevHiddenKey = JSON.stringify([...prevManagedHiddenPaths].sort());
   const hostResults = [];
 
   for (const host of hosts) {
@@ -202,9 +206,15 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
   }
 
   let finalCatalogRows = catalogRows;
-  if (!options.dryRun && JSON.stringify([...claudeManagedCopies].sort()) !== prevManagedKey) {
+  if (
+    !options.dryRun &&
+    (JSON.stringify([...claudeManagedCopies].sort()) !== prevManagedKey ||
+      JSON.stringify([...antigravityHiddenAgentsPaths].sort()) !== prevHiddenKey)
+  ) {
     const postScan = scanSkillSources(env);
-    finalCatalogRows = buildCatalogRows(postScan, coreSet, catalogRows);
+    finalCatalogRows = buildCatalogRows(postScan, coreSet, catalogRows, {
+      managedHiddenPaths: antigravityHiddenAgentsPaths,
+    });
     saveCatalog(env.shelfHome, finalCatalogRows);
   }
 
@@ -252,6 +262,22 @@ function cmdAudit(env, flags) {
       : 0;
 
   const antigravityBudget = detected.antigravity ? auditAntigravityBudget(env, scan) : null;
+  const existingCfg = loadShelfConfig(env);
+  const managedHiddenSet = new Set((existingCfg?.antigravityHiddenAgentsPaths || []).map(p => normPath(p)));
+  const upstreamHiddenSkills = scan.entries
+    .filter(e => e.disabledByFrontmatter && !managedHiddenSet.has(e.normPath))
+    .map(e => e.name);
+  const hiddenDrift = [];
+  if (existingCfg && Array.isArray(existingCfg.coreSkills)) {
+    const cfgCore = new Set(existingCfg.coreSkills);
+    for (const entry of scan.entries) {
+      const owner = scan.unique.get(entry.name);
+      const isCanonicalCore = cfgCore.has(entry.name) && owner && owner.normPath === entry.normPath;
+      if (isCanonicalCore && entry.disabledByFrontmatter) {
+        hiddenDrift.push({ name: entry.name, path: entry.path, reason: 'core_but_hidden' });
+      }
+    }
+  }
 
   const report = {
     userHome: env.userHome,
@@ -264,6 +290,10 @@ function cmdAudit(env, flags) {
     duplicates: scan.duplicates,
     frontmatterIssuesCount: scan.issueSkills.length,
     frontmatterIssues: scan.issueSkills,
+    upstreamHiddenCount: upstreamHiddenSkills.length,
+    upstreamHiddenSkills,
+    hiddenDriftCount: hiddenDrift.length,
+    hiddenDrift,
     estimatedRawPromptChars: scan.totalRawChars,
     estimatedUniquePromptChars: scan.estimatedPromptChars,
     estimatedUniqueTokens: scan.estimatedTokens,
@@ -312,6 +342,12 @@ function cmdAudit(env, flags) {
       `Issues         : ${scan.issueSkills.map(i => `${i.name}(${i.issues.join('+')})`).join(', ')}`
     );
   }
+  if (upstreamHiddenSkills.length > 0) {
+    console.log(`Upstream hidden: ${upstreamHiddenSkills.length} (${upstreamHiddenSkills.slice(0, 10).join(', ')}${upstreamHiddenSkills.length > 10 ? ', ...' : ''})`);
+  }
+  if (hiddenDrift.length > 0) {
+    console.log(`Hidden drift   : ${hiddenDrift.map(d => `${d.name}(${d.reason})`).join(', ')}`);
+  }
 }
 
 function cmdApply(env, flags) {
@@ -335,6 +371,12 @@ function cmdApply(env, flags) {
   console.log(
     `${result.dryRun ? '[DRY-RUN] ' : ''}Applied agent-skill-shelf: hosts=[${result.hosts.join(', ')}], core=${result.coreCount}, shelf=${result.shelfCount}, codexBudget=${result.codexBudget}`
   );
+  const agyResult = result.hostResults.find(h => h.host === 'antigravity');
+  if (agyResult?.upstreamHiddenCoreConflicts?.length > 0) {
+    console.log(
+      `WARNING upstream-hidden Core conflict(s): ${agyResult.upstreamHiddenCoreConflicts.join(', ')} (remove from Core or remove disable-model-invocation in source SKILL.md)`
+    );
+  }
   if (result.backupDir) {
     console.log(`Backups saved to: ${result.backupDir}`);
   }
@@ -355,11 +397,18 @@ function cmdSync(env, flags) {
     console.log(JSON.stringify({ ...res, newlyAddedPaths: undefined }, null, 2));
   } else if (!flags.quiet) {
     console.log(
-      `${res.dryRun ? '[DRY-RUN] ' : ''}Synced skill-shelf: total=${res.totalCatalog}, core=${res.coreCount}, shelf=${res.shelfCount}, added=${res.newlyAdded.length}, stale=${res.stalePaths.length}, catalogChanged=${res.catalogChanged}, configChanged=${res.configChanged}`
+      `${res.dryRun ? '[DRY-RUN] ' : ''}Synced skill-shelf: total=${res.totalCatalog}, core=${res.coreCount}, shelf=${res.shelfCount}, added=${res.newlyAdded.length}, stale=${res.stalePaths.length}, hiddenDrift=${res.hiddenDrift?.length || 0}, catalogChanged=${res.catalogChanged}, configChanged=${res.configChanged}`
     );
   }
 
-  if (flags.check && (res.catalogChanged || res.configChanged || res.newlyAdded.length > 0)) {
+  if (
+    flags.check &&
+    (res.catalogChanged ||
+      res.configChanged ||
+      res.newlyAdded.length > 0 ||
+      res.stalePaths.length > 0 ||
+      (res.hiddenDrift?.length || 0) > 0)
+  ) {
     process.exitCode = 1;
   }
 }

@@ -128,7 +128,9 @@ All end-to-end tests run inside isolated temporary directories via `--user-home`
 
 [MIT](./LICENSE)
 
-## Optional prompt routing (v0.4.0)
+## Optional prompt routing (v0.4.0+)
+
+> **v0.4.1**: Fixed hidden-flag drift blind spots in `route` (`hidden: true` fallback), fixed Antigravity `enable` copying stale `disable-model-invocation: true` flags into Core plugins, added quoted/commented YAML flag parsing, added local `<shelfHome>/route-rules.json`, and expanded `doctor` / `sync --check` checks.
 
 After `apply`, register **one** command in your host's hook settings. Replace the runtime path with its absolute path. Use `--shelf-home` for a custom shelf.
 
@@ -137,6 +139,16 @@ After `apply`, register **one** command in your host's hook settings. Replace th
 | Claude Code or Codex UserPromptSubmit | `node "<runtime>/bin/skill-shelf.mjs" route --host claude` (use `codex` for Codex) |
 | Antigravity first invocation | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity` |
 
-The hook reads one JSON payload from stdin and returns JSON on stdout. It suggests up to three Shelf paths using skill names, English keywords and local tags. Add tags such as `数据库` for Chinese prompts. Only configure trusted skill sources. The hook never executes skills, syncs the catalog or edits host settings. Run `sync` after installs. To disable routing, remove the hook before deleting the runtime.
+The hook reads one JSON payload from stdin and returns JSON on stdout. It suggests up to three Shelf paths using skill names (including non-ASCII names), English keywords, local tags, and any optional regex rules you define in `<shelfHome>/route-rules.json`:
+
+```json
+{
+  "rules": [
+    { "id": "db-zh", "pattern": "(database|数据库)", "skills": ["example-db-skill"] }
+  ]
+}
+```
+
+Add tags such as `数据库` or local `route-rules.json` rules for non-English prompts. The catalog also tracks `hidden` (from `disable-model-invocation: true`, including quoted/commented YAML forms), so `route` still surfaces drifted hidden Core skills instead of leaving a blind spot, while `doctor` (`catalog-integrity`, `host-antigravity`, `route-rules`) and `sync --check` flag drift, stale paths, and upstream-hidden Core conflicts. Only configure trusted skill sources. The hook never executes skills, syncs the catalog or edits host settings. Run `sync` after installs. To disable routing, remove the hook before deleting the runtime.
 
 With a session ID, `route-state.json` keeps hashes of sessions and suggested names for up to 128 sessions. Explicit names such as `$db-plan` can repeat. No prompts are saved by the router. Without a session ID, suggestions are stateless.
