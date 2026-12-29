@@ -825,6 +825,15 @@ function buildManagerSkillMarkdown(env) {
  * @param {object} [options]
  * @returns {object}
  */
+function getPackageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+    return pkg.version || '0.5.0';
+  } catch {
+    return '0.5.0';
+  }
+}
+
 export function applyAntigravity(env, scanResult, coreSet, options = {}) {
   const occupiedSkills = collectOtherAntigravityPluginSkills(env);
   const pluginDir = env.antigravityPluginDir;
@@ -881,7 +890,7 @@ export function applyAntigravity(env, scanResult, coreSet, options = {}) {
     const pluginJson = {
       name: 'skill-shelf',
       displayName: 'Agent Skill Shelf',
-      version: '0.4.1',
+      version: getPackageVersion(),
       description: 'Tiered Core skills plus fast local routing and auto-sync for the On-Demand Skill Shelf.',
     };
     fs.writeFileSync(

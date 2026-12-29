@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { expandQuery, getOrBuildBm25Index, scoreDocumentBm25 } from './bm25.mjs';
 import { normPath, toPosix } from './paths.mjs';
 
 const STOPWORDS = new Set([
@@ -177,7 +178,8 @@ function hasWordBoundary(text, term) {
 }
 
 /**
- * Search skills using hybrid lexical + BM25-like IDF weighting and CJK tag/phrase matching.
+ * Search skills using BM25F field-weighted ranking, English stemming, built-in
+ * bilingual synonym expansion, and CJK tag/phrase matching.
  * Deduplicates only exact-content duplicates (same name + sha256), preserving same-name skills
  * with distinct content across different roots, and distinguishes core, shelf, and newly discovered skills.
  * @param {Array<object>} rows
@@ -200,90 +202,51 @@ export function searchSkills(rows, query, options = {}) {
     }
     return r.tier === tierFilter;
   });
+  if (pool.length === 0) return [];
 
-  const { ascii, cjkPhrases, cjkBigrams } = extractQueryTerms(cleanQuery);
-  const allTerms = [...ascii, ...cjkPhrases];
-  const nDocs = Math.max(1, pool.length);
-
-  const idfMap = new Map();
-  for (const term of allTerms) {
-    let df = 0;
-    for (const r of pool) {
-      const text = `${r.name} ${(r.tags || []).join(' ')} ${r.description || ''}`.toLowerCase();
-      if (text.includes(term)) df += 1;
-    }
-    const idf = Math.log(1 + (nDocs - df + 0.5) / (df + 0.5));
-    idfMap.set(term, idf);
-  }
+  const index = getOrBuildBm25Index(pool);
+  const { rawTokens, synonymTokens, allTokens } = expandQuery(cleanQuery, { filterGeneric: false });
+  const rawSet = new Set(rawTokens);
+  const synOnlySet = new Set(synonymTokens.filter(t => !rawSet.has(t)));
+  const { cjkPhrases } = extractQueryTerms(cleanQuery);
+  const rawWords = cleanQuery.split(/[\s,;/]+/).filter(Boolean);
 
   const scored = [];
-  for (const row of pool) {
+  for (const doc of index.docs) {
+    const row = doc.row;
     const nameLower = String(row.name || '').toLowerCase();
     const descLower = String(row.description || '').toLowerCase();
     const tagsLower = normalizeTags(row.tags || []);
     const tagsJoined = tagsLower.join(' ');
 
-    let score = nameLower === cleanQuery ? 1000 : 0;
-    let matchedCount = 0;
+    const bm25 = scoreDocumentBm25(doc, allTokens, index, {
+      synonymSet: synOnlySet,
+      synonymDiscount: 0.85,
+    });
 
-    for (const term of ascii) {
-      const idf = idfMap.get(term) ?? 1;
-      let hit = false;
-      if (hasWordBoundary(nameLower, term)) {
-        score += 40;
-        hit = true;
-      } else if (nameLower.includes(term)) {
-        score += 18;
-        hit = true;
-      }
-
-      if (tagsLower.includes(term)) {
-        score += 35;
-        hit = true;
-      } else if (tagsJoined.includes(term)) {
-        score += 16;
-        hit = true;
-      }
-
-      if (hasWordBoundary(descLower, term)) {
-        score += Math.min(18, Math.max(6, Math.round(6 + 4 * idf)));
-        hit = true;
-      } else if (descLower.includes(term)) {
-        score += Math.min(10, Math.max(3, Math.round(3 + 2 * idf)));
-        hit = true;
-      }
-      if (hit) matchedCount += 1;
+    let score = bm25.score;
+    if (nameLower === cleanQuery) {
+      score += 1000;
+    } else if (cleanQuery.length >= 3 && nameLower.includes(cleanQuery)) {
+      score += 35;
     }
 
     for (const phrase of cjkPhrases) {
-      const idf = idfMap.get(phrase) ?? 1;
-      let hit = false;
-      if (nameLower.includes(phrase)) { score += 40; hit = true; }
-      if (tagsLower.includes(phrase)) {
-        score += 35;
-        hit = true;
-      } else if (tagsJoined.includes(phrase)) {
-        score += 22;
-        hit = true;
-      }
-      if (descLower.includes(phrase)) {
-        score += Math.min(20, Math.max(8, Math.round(8 + 4 * idf)));
-        hit = true;
-      }
-      if (hit) matchedCount += 1;
+      if (tagsLower.includes(phrase)) score += 24;
+      else if (tagsJoined.includes(phrase)) score += 12;
+      if (nameLower.includes(phrase)) score += 20;
     }
 
-    if (allTerms.length > 1 && matchedCount === allTerms.length) {
-      score += 30;
+    for (const w of rawWords) {
+      if (w.length < 2) continue;
+      if (hasWordBoundary(nameLower, w)) score += 12;
+      else if (nameLower.includes(w)) score += 8;
+      else if (tagsLower.includes(w)) score += 10;
+      else if (descLower.includes(w)) score += 1.5;
     }
 
-    if (cjkBigrams.length > 0 && cjkBigrams.some(bg => !cjkPhrases.includes(bg))) {
-      for (const bg of cjkBigrams) {
-        if (cjkPhrases.includes(bg)) continue;
-        if (nameLower.includes(bg)) score += 18;
-        if (tagsJoined.includes(bg)) score += 16;
-        if (descLower.includes(bg)) score += 8;
-      }
+    if (rawTokens.length > 1 && bm25.matchedTerms >= Math.min(rawTokens.length, 2)) {
+      score += 6 * Math.min(bm25.matchedTerms, 4);
     }
 
     if (score > 0) {
@@ -298,7 +261,7 @@ export function searchSkills(rows, query, options = {}) {
         sha256: row.sha256 || '',
         tags: row.tags || [],
         description: String(row.description || '').slice(0, 240),
-        score,
+        score: Math.round(score * 100) / 100,
       });
     }
   }

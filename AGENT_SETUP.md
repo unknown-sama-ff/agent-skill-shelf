@@ -74,9 +74,9 @@ If the user has a dedicated preference for max auto-core size without a custom l
 
 ---
 
-## Step 4 (Optional): Bilingual / Synonym Tag Enrichment
+## Step 4 (Optional): Custom Bilingual / Synonym Tag Enrichment
 
-If the user works in multiple languages (e.g., Chinese prompts querying English skills) or wants better recall without runtime LLM calls, use your own model turn once during setup to enrich local `tags`:
+`skill-shelf` already includes built-in BM25F + English stemming + common Chinese/English synonym expansion out of the box. If the user has proprietary/niche domain skills or works in additional languages and wants even stronger recall without runtime LLM calls, use your own model turn once during setup to enrich local `tags`:
 
 1. Export the catalog metadata:
    ```bash

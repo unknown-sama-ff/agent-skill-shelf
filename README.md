@@ -42,7 +42,7 @@ Your agent will run a read-only `audit` first, present the numbers and suggested
    - Codex: enabled             hidden from upfront prompt)
    - Antigravity: plugin                  |
    - Claude: native            [ skill-shelf find "<kw>" ]
-                                (BM25 + word-boundary + CJK tags)
+                                (BM25F + bilingual synonyms + CJK tags)
                                           |
                           +---------------+---------------+
                           |                               |
@@ -111,7 +111,7 @@ node bin/skill-shelf.mjs restore --purge-home
 ## Honest Limitations
 
 - **Agent-initiated recall**: The shelf relies on routing rules (`AGENTS.md` / `CLAUDE.md` / Antigravity rules) instructing the model to run `skill-shelf find` when specialized workflows are needed; models may occasionally skip lookup if a task looks generic.
-- **English-only skill descriptions**: Out of the box, lexical search only matches words present in each `SKILL.md`'s `name` and `description`. Use Step 4 in [AGENT_SETUP.md](./AGENT_SETUP.md) (`tags --import`) so your agent adds bilingual/synonym tags once during setup.
+- **Domain-specific jargon & custom languages**: Built-in BM25F + English stemming + bilingual (Chinese ↔ English) synonyms cover common engineering, database, DevOps, AI/ML, academic, and visual workflows out of the box. For niche or proprietary vocabulary (or other languages), run Step 4 in [AGENT_SETUP.md](./AGENT_SETUP.md) (`tags --import`) or define local `route-rules.json` rules.
 - **Claude Code native hiding**: Claude Code does not expose a per-skill `enabled = false` flag in `settings.json` like Codex, so `apply` installs the routing rule in `CLAUDE.md` and manages cross-host `enable`/`disable` copies safely without touching pre-existing `~/.claude/skills/`.
 
 ---
@@ -130,6 +130,8 @@ All end-to-end tests run inside isolated temporary directories via `--user-home`
 
 ## Optional prompt routing (v0.4.0+)
 
+> **v0.5.0**: Upgraded `find` and `route` to a shared zero-dependency **BM25F + English stemming + built-in bilingual (Chinese ↔ English) synonym engine** (`src/bm25.mjs`), added adaptive IDF/score precision gates for standalone BM25 auto-routing with zero false positives on generic dev prompts, added ASCII literal BM25 tie-breaking inside multi-skill `route-rules.json` / tag matches, and protected `upstreamHidden` (`user-only`) skills from fuzzy auto-routing.
+>
 > **v0.4.1**: Fixed hidden-flag drift blind spots in `route` (`hidden: true` fallback), fixed Antigravity `enable` copying stale `disable-model-invocation: true` flags into Core plugins, added quoted/commented YAML flag parsing, added local `<shelfHome>/route-rules.json`, and expanded `doctor` / `sync --check` checks.
 
 After `apply`, register **one** command in your host's hook settings. Replace the runtime path with its absolute path. Use `--shelf-home` for a custom shelf.
@@ -139,7 +141,7 @@ After `apply`, register **one** command in your host's hook settings. Replace th
 | Claude Code or Codex UserPromptSubmit | `node "<runtime>/bin/skill-shelf.mjs" route --host claude` (use `codex` for Codex) |
 | Antigravity first invocation | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity` |
 
-The hook reads one JSON payload from stdin and returns JSON on stdout. It suggests up to three Shelf paths using skill names (including non-ASCII names), English keywords, local tags, and any optional regex rules you define in `<shelfHome>/route-rules.json`:
+The hook reads one JSON payload from stdin and returns JSON on stdout. It suggests up to three Shelf paths using explicit skill names (including non-ASCII names), optional `<shelfHome>/route-rules.json` regex rules (with intra-rule BM25 tie-breaking), local tags, and precision-gated BM25F + built-in bilingual synonym matching:
 
 ```json
 {
@@ -149,6 +151,6 @@ The hook reads one JSON payload from stdin and returns JSON on stdout. It sugges
 }
 ```
 
-Add tags such as `数据库` or local `route-rules.json` rules for non-English prompts. The catalog also tracks `hidden` (from `disable-model-invocation: true`, including quoted/commented YAML forms), so `route` still surfaces drifted hidden Core skills instead of leaving a blind spot, while `doctor` (`catalog-integrity`, `host-antigravity`, `route-rules`) and `sync --check` flag drift, stale paths, and upstream-hidden Core conflicts. Only configure trusted skill sources. The hook never executes skills, syncs the catalog or edits host settings. Run `sync` after installs. To disable routing, remove the hook before deleting the runtime.
+Common Chinese/English technical prompts now match out of the box via built-in bilingual synonyms; add local `tags` or `<shelfHome>/route-rules.json` rules for custom or proprietary vocabulary. Upstream author-hidden (`upstreamHidden: true`) skills are never surfaced by fuzzy auto-routing (only explicit names or explicit `route-rules.json` rules). The catalog also tracks `hidden` (from `disable-model-invocation: true`, including quoted/commented YAML forms), so `route` still surfaces drifted hidden Core skills instead of leaving a blind spot, while `doctor` (`catalog-integrity`, `host-antigravity`, `route-rules`) and `sync --check` flag drift, stale paths, and upstream-hidden Core conflicts. Only configure trusted skill sources. The hook never executes skills, syncs the catalog or edits host settings. Run `sync` after installs. To disable routing, remove the hook before deleting the runtime.
 
 With a session ID, `route-state.json` keeps hashes of sessions and suggested names for up to 128 sessions. Explicit names such as `$db-plan` can repeat. No prompts are saved by the router. Without a session ID, suggestions are stateless.

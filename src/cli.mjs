@@ -80,13 +80,13 @@ Commands:
   audit                      Read-only scan of installed hosts, skills, duplicates, and savings
   apply                      Configure Core + On-Demand Shelf across detected or selected hosts
   sync                       Incrementally index newly installed skills into Shelf and sync Codex config
-  find "<query>"             Auto-sync & search the shelf (BM25 + CJK tags + multi-source aware)
+  find "<query>"             Auto-sync & search the shelf (BM25F + bilingual synonyms + CJK tags)
   enable <name>              Promote a skill from the On-Demand Shelf into Core
   disable <name>             Demote a Core skill back to the On-Demand Shelf
   list                       Show Core and Shelf counts and skill names
   tags --export | --import   Export skill metadata or import bilingual search tags JSON
   tags --set <name> <t1,t2>  Set comma-separated search tags for a skill
-  route --host <host>        Suggest Shelf skills from stdin hook JSON (codex|claude|antigravity)
+  route --host <host>        Zero-LLM BM25F + bilingual prompt router from stdin hook JSON (codex|claude|antigravity)
   doctor                     Verify runtime, catalog, sync drift, and host integrations
   restore                    Remove managed host blocks/plugins and restore original configs
 

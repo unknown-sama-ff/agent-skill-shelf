@@ -197,6 +197,9 @@ describe('agent-skill-shelf end-to-end', () => {
     const pluginDir = path.join(userHome, '.gemini', 'config', 'plugins', 'skill-shelf');
     const pluginJson = JSON.parse(fs.readFileSync(path.join(pluginDir, 'plugin.json'), 'utf8'));
     assert.equal(pluginJson.name, 'skill-shelf');
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+    assert.equal(pluginJson.version, pkgJson.version);
+    assert.equal(fs.existsSync(path.join(shelfHome, 'runtime', 'src', 'bm25.mjs')), true);
 
     // Normalized frontmatter in copy, while original remains untouched
     const normMd = fs.readFileSync(
@@ -751,6 +754,118 @@ it('detects quoted disable-model-invocation, upstream-hidden Core conflicts, cat
     assert.equal(restoreRes.status, 0, restoreRes.stderr);
     const afterRestore = fs.readFileSync(path.join(agentsSkills, 'upstream-quoted', 'SKILL.md'), 'utf8');
     assert.match(afterRestore, /disable-model-invocation:\s*"true"\s*# upstream only/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('v0.5.0: BM25F + built-in bilingual synonyms work in find & route with intra-rule rerank, zero false positives, and upstreamHidden guard', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shelf-bm25-v050-'));
+  try {
+    const shelfHome = path.join(root, 'shelf');
+    fs.mkdirSync(shelfHome, { recursive: true });
+
+    const skillDefs = [
+      ['observability-and-instrumentation', 'OpenTelemetry tracing, Prometheus metrics, and distributed observability instrumentation.', false],
+      ['postgres-patterns', 'PostgreSQL schema design, SQL indexing, and slow query optimization.', false],
+      ['mysql-patterns', 'MySQL and MariaDB indexing, query tuning, and transaction patterns.', false],
+      ['database-migrations', 'Safe zero-downtime database schema migrations and rollback checklists.', false],
+      ['scientific-writing', 'Academic manuscript drafting, journal paper editing, and abstract polishing.', false],
+      ['prisma-patterns', 'Prisma ORM schema modeling, queries, and connection pooling.', false],
+      ['redis-patterns', 'Redis caching patterns, cache stampede prevention, and eviction tuning.', false],
+      ['docker-patterns', 'Dockerfile best practices and multi-container Compose workflows.', false],
+      ['kubernetes-patterns', 'Kubernetes deployments, Helm charts, and pod debugging.', false],
+      ['rust-patterns', 'Rust ownership, async Tokio services, and Cargo workspace conventions.', false],
+      ['desktop-e2e-helper', 'Desktop GUI E2E testing automation for native windows.', false],
+      ['git-workflow', 'Git branching strategy and commit hygiene workflow.', false],
+      ['upstream-secret-redis', 'Redis cluster maintenance reserved for explicit user invocation only.', true],
+    ];
+
+    const rows = skillDefs.map(([name, description, upstreamHidden]) => {
+      const dir = writeSkill(
+        path.join(root, 'skills'),
+        name,
+        `---\nname: ${name}\ndescription: ${description}\n${upstreamHidden ? 'disable-model-invocation: true\n' : ''}---\n`
+      );
+      return {
+        name,
+        tier: 'shelf',
+        source: 'agents',
+        path: path.join(dir, 'SKILL.md').replace(/\\/g, '/'),
+        sha256: name,
+        hidden: upstreamHidden,
+        ...(upstreamHidden ? { upstreamHidden: true } : {}),
+        description,
+        tags: [],
+      };
+    });
+    fs.writeFileSync(path.join(shelfHome, 'catalog.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+    const findTop = q => {
+      const res = runCliCmd(['find', q, '--no-sync', '--user-home', root, '--shelf-home', shelfHome]);
+      assert.equal(res.status, 0, res.stderr);
+      const firstLine = res.stdout.trim().split(/\r?\n/)[0];
+      return firstLine ? JSON.parse(firstLine) : null;
+    };
+
+    // 1. Out-of-the-box bilingual find WITHOUT manual tags
+    assert.equal(findTop('可观测性 链路追踪').name, 'observability-and-instrumentation');
+    assert.equal(findTop('论文润色').name, 'scientific-writing');
+    assert.equal(findTop('表结构迁移').name, 'database-migrations');
+    assert.equal(findTop('migrating databases').name, 'database-migrations');
+
+    const invokeRoute = (prompt, host = 'antigravity', session = 's-bm25') => {
+      const payload = host === 'antigravity'
+        ? { lastUserInput: prompt, conversationId: session }
+        : { prompt, session_id: session };
+      const res = spawnSync(process.execPath, [CLI_PATH, 'route', '--host', host, '--shelf-home', shelfHome], {
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      assert.equal(res.status, 0, res.stderr);
+      return JSON.parse(res.stdout);
+    };
+
+    // 2. Standalone BM25F + bilingual synonym auto-routing WITHOUT route-rules.json or tags
+    const otelHit = invokeRoute('帮我配置 OpenTelemetry 可观测性和链路追踪', 'antigravity', 's-otel');
+    assert.match(otelHit.injectSteps[0].systemMessage.systemMessage, /observability-and-instrumentation/);
+
+    const prismaHit = invokeRoute('帮我优化 Prisma schema 查询性能', 'codex', 's-prisma');
+    assert.match(prismaHit.hookSpecificOutput.additionalContext, /prisma-patterns/);
+
+    // 3. upstreamHidden (user-only) skill NEVER surfaces via fuzzy BM25 auto-routing, ONLY via explicit mention
+    const redisFuzzy = invokeRoute('帮我解决 Redis 缓存穿透和缓存雪崩', 'antigravity', 's-redis');
+    const redisText = redisFuzzy.injectSteps[0].systemMessage.systemMessage;
+    assert.match(redisText, /redis-patterns/);
+    assert.doesNotMatch(redisText, /upstream-secret-redis/);
+    const redisExplicit = invokeRoute('请按 $upstream-secret-redis 执行维护', 'antigravity', 's-redis');
+    assert.match(redisExplicit.injectSteps[0].systemMessage.systemMessage, /upstream-secret-redis/);
+
+    // 4. Generic dev prompts (including git status & Desktop file paths) produce ZERO false positives
+    const genericPrompts = [
+      '帮我看看 git status 改了哪些文件',
+      '把这行代码里的变量名改一下',
+      '检查一下 D:\\Desktop\\my-project 这个目录有什么改动',
+      '请帮我修一下这个 JSON 文件的格式错误',
+      'ok',
+      '继续',
+    ];
+    for (const [idx, gp] of genericPrompts.entries()) {
+      assert.deepEqual(invokeRoute(gp, 'antigravity', `s-neg-${idx}`), {}, `Unexpected route hit for generic prompt: ${gp}`);
+      assert.deepEqual(invokeRoute(gp, 'claude', `s-neg-c-${idx}`), { continue: true }, `Unexpected claude hit for: ${gp}`);
+    }
+
+    // 5. Intra-rule ASCII BM25 reranking inside route-rules.json (MySQL ranks #1 even when listed 2nd)
+    fs.writeFileSync(path.join(shelfHome, 'route-rules.json'), JSON.stringify({
+      rules: [
+        { id: 'db-sql', pattern: '(postgres|mysql|慢查询|索引优化)', skills: ['postgres-patterns', 'mysql-patterns', 'database-migrations'] },
+      ],
+    }), 'utf8');
+    const mysqlHit = invokeRoute('帮我优化 MySQL 慢查询和索引优化', 'antigravity', 's-mysql');
+    const mysqlMsg = mysqlHit.injectSteps[0].systemMessage.systemMessage;
+    const mysqlItems = JSON.parse(mysqlMsg.split('\n')[1]);
+    assert.equal(mysqlItems[0].name, 'mysql-patterns');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

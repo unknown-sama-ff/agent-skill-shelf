@@ -42,7 +42,7 @@
    - Codex: 保持启用               从原生首屏目录隐藏)
    - Antigravity: 独立插件                    |
    - Claude: 原生目录            [ skill-shelf find "<关键词>" ]
-                                (BM25 + 词边界 + 中英标签匹配)
+                                (BM25F + 中英同义词 + CJK 标签)
                                               |
                               +---------------+---------------+
                               |                               |
@@ -111,7 +111,7 @@ node bin/skill-shelf.mjs restore --purge-home
 ## 坦诚说明的局限性
 
 - **触发仍依赖提示词规则**：模型偶尔会在看起来很简单的任务上跳过查库；明确点名或遇到复杂专项流程时效果最稳。
-- **开箱默认为英文词法检索**：如果某技能原文只有英文 `description`，直接用中文搜可能漏召回；建议按 [AGENT_SETUP.md](./AGENT_SETUP.md) 第 4 步让你的 Agent 在部署时顺手生成一次中英文 `tags` 即可大幅改善。
+- **小众领域词汇与非中英语种**：开箱已内置 BM25F + 英文词干提取 + 常见工程/数据库/DevOps/AI/学术/文档领域的中英文双语同义词扩展；若涉及细分专有术语或其它语种，仍建议按 [AGENT_SETUP.md](./AGENT_SETUP.md) 第 4 步补充一次 `tags` 或在本地 `route-rules.json` 追加规则。
 - **Claude Code 原生目录限制**：Claude Code 暂不支持类似 Codex 的单技能 `enabled = false` 开关，因此本工具对其仅管理 `CLAUDE.md` 路由块与跨目录 `enable` 副本。
 
 ---
@@ -130,6 +130,8 @@ npm test
 
 ## 可选的提示词路由（v0.4.0+）
 
+> **v0.5.0**：`find` 与 `route` 统一升级为零依赖 **BM25F + 英文词干 + 内置中英双语同义词检索引擎**（`src/bm25.mjs`），为独立 BM25 自动路由增加按技能库规模自适应的 IDF/分数精度闸门（零误触发常规开发提问），新增自定义规则/标签命中后的 ASCII 字面量 BM25 组内重排，并保护上游隐藏（`upstreamHidden`）技能不被模糊自动路由误召回。
+>
 > **v0.4.1**：修复 `route` 在状态/frontmatter 漂移时的盲区（兼容 `hidden: true` 兜底），修复 Antigravity `enable` 时先复制再清 flag 导致插件内副本仍被隐藏的 bug，兼容带引号/注释的 YAML 隐藏标记，新增纯本地可选 `<shelfHome>/route-rules.json`，并增强 `doctor` 与 `sync --check` 自检。
 
 执行 `apply` 后，在宿主的钩子设置中选用一条命令。请将 `<runtime>` 换成运行目录的绝对路径。自定义库位置可追加 `--shelf-home` 参数。
@@ -139,7 +141,7 @@ npm test
 | Claude Code 或 Codex 的 UserPromptSubmit | `node "<runtime>/bin/skill-shelf.mjs" route --host claude`（Codex 请将末尾参数改为 `codex`） |
 | Antigravity 每轮首次调用 | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity` |
 
-钩子从标准输入读取一份 JSON，向标准输出返回 JSON。它根据技能名（兼容非 ASCII 名称）、英文关键词、本地标签，以及可选的 `<shelfHome>/route-rules.json` 自定义正则规则推荐最多三个按需技能路径：
+钩子从标准输入读取一份 JSON，向标准输出返回 JSON。它结合显式技能名（兼容非 ASCII 名称）、可选的 `<shelfHome>/route-rules.json` 自定义正则规则（含组内 BM25 重排）、本地标签，以及带精度闸门的 BM25F + 内置中英双语同义词检索，推荐最多三个按需技能路径：
 
 ```json
 {
@@ -149,6 +151,6 @@ npm test
 }
 ```
 
-中文或非英文任务可提前补充标签（如“数据库”）或在本地 `route-rules.json` 配置意图规则（该文件仅存本地，不随仓库分发）。索引现已记录 `hidden` 状态（兼容带引号/注释的 `disable-model-invocation: true`），即使发生状态与 frontmatter 漂移，`route` 仍可兜底召回被隐藏的技能；`doctor`（新增 `catalog-integrity`、`route-rules` 检查与 Core 副本隐藏冲突检测）及 `sync --check` 会主动报告漂移、失效路径与上游隐藏冲突。请只接入可信技能源。钩子不会执行技能、同步索引或修改宿主配置。安装新技能后请运行 `sync`，卸载运行目录前请先移除钩子。
+常见中英文工程/数据库/DevOps/学术等任务现已支持开箱即用的双语检索与路由；针对团队私有词汇或特定领域，可继续补充本地 `tags` 或在 `<shelfHome>/route-rules.json` 配置意图规则（该文件仅存本地，不随仓库分发）。上游自带隐藏的 `upstreamHidden`（`user-only`）技能仅在显式点名或明确写入 `route-rules.json` 时触发，绝不参与模糊自动路由。索引现已记录 `hidden` 状态（兼容带引号/注释的 `disable-model-invocation: true`），即使发生状态与 frontmatter 漂移，`route` 仍可兜底召回被隐藏的技能；`doctor`（新增 `catalog-integrity`、`route-rules` 检查与 Core 副本隐藏冲突检测）及 `sync --check` 会主动报告漂移、失效路径与上游隐藏冲突。请只接入可信技能源。钩子不会执行技能、同步索引或修改宿主配置。安装新技能后请运行 `sync`，卸载运行目录前请先移除钩子。
 
 有会话标识时，`route-state.json` 仅保存最近最多 128 个会话及推荐技能名的哈希值。明确点名（如 `$db-plan`）可重复推荐。路由器不保存提示词，没有会话标识时不做跨轮去重。

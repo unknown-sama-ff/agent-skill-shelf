@@ -1,23 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { expandQuery, GENERIC_TOKENS, getOrBuildBm25Index, scoreDocumentBm25 } from './bm25.mjs';
 import { loadCatalog, normalizeTags } from './search.mjs';
 
 const CHATTER_ONLY_RE = /^(?:好的|好|行|可以|嗯+|谢谢|感谢|明白|了解|收到|确认|同意|继续|下一步|开始|执行|没问题|不错|太好了|辛苦了|加油|对|是的|不是|不对|不用了|先这样|ok|okay|yes|yep|yeah|no|nope|sure|go|go ahead|continue|proceed|thanks|thank you|thx|done|lgtm|next|why|\?+|？+|!+|！+|。+)$/i;
-
-const GENERIC_TOKENS = new Set([
-  'the', 'and', 'for', 'with', 'use', 'when', 'from', 'that', 'this', 'have', 'will',
-  'your', 'about', 'into', 'only', 'also', 'some', 'more', 'very', 'just', 'like',
-  'code', 'file', 'files', 'test', 'tests', 'help', 'make', 'build', 'run', 'fix',
-  'add', 'check', 'read', 'write', 'edit', 'update', 'create', 'delete', 'remove',
-  'project', 'system', 'tool', 'tools', 'data', 'error', 'errors', 'issue', 'issues',
-  'please', 'need', 'want', 'how', 'what', 'why', 'can', 'you', 'could', 'would',
-  'should', 'does', 'work', 'working', 'new', 'old', 'all', 'any', 'get', 'set',
-  'list', 'show', 'find', 'search', 'look', 'see', 'try', 'using', 'used', 'based',
-  'design', 'plan', 'report', 'document', 'script', 'config', 'server', 'client',
-  'app', 'web', 'page', 'user', 'model', 'local', 'auto', 'mode', 'step', 'steps',
-  'skill', 'skills', 'hook', 'hooks', 'prompt', 'chat', 'task', 'feature', 'function'
-]);
 
 const SAFE_SKILL_NAME_RE = /^[^\s/\\:\x00-\x1f]{1,128}$/;
 const SAFE_REGEX_FLAGS_RE = /^[imsu]*$/;
@@ -94,13 +81,20 @@ export function inspectRouteRules(shelfHome, host = null) {
   return { exists: true, validRules, errors };
 }
 
+function isChatterOrTooShort(prompt) {
+  const trimmed = String(prompt ?? '').trim();
+  if (!trimmed) return true;
+  if (CHATTER_ONLY_RE.test(trimmed)) return true;
+  if (/skill\.md\b|skill-shelf(?:\.mjs)?\s+find\b/i.test(trimmed)) return true;
+  const visible = trimmed.replace(/[\s\p{P}\p{S}]/gu, '');
+  if (visible.length < 4 && !/^\$?[a-z0-9]+-[a-z0-9-]+$/i.test(trimmed)) return true;
+  return false;
+}
+
 function selectSkills(prompt, rows, host, customRules = []) {
   const lower = prompt.toLowerCase().trim();
-  if (!lower || CHATTER_ONLY_RE.test(lower) || /skill\.md\b|skill-shelf(?:\.mjs)?\s+find\b/i.test(lower)) return [];
+  if (isChatterOrTooShort(prompt) || !Array.isArray(rows) || rows.length === 0) return [];
 
-  const tokens = new Set(
-    (lower.match(/[a-z][a-z0-9-]{2,}/g) || []).filter(t => !GENERIC_TOKENS.has(t)).slice(0, 64)
-  );
   // Treat a skill as natively visible only when a non-stale Core entry is NOT hidden by frontmatter.
   const visibleCoreNames = new Set(
     rows.filter(r => !r.stale && r.tier === 'core' && r.hidden !== true).map(r => r.name)
@@ -116,9 +110,27 @@ function selectSkills(prompt, rows, host, customRules = []) {
     });
   }
 
+  // Index all non-stale skills for accurate corpus IDF, then score routable candidates.
+  const activeRows = rows.filter(r => r && !r.stale && typeof r.name === 'string' && SAFE_SKILL_NAME_RE.test(r.name));
+  const bm25Index = getOrBuildBm25Index(activeRows);
+  const { rawTokens, synonymTokens, allTokens } = expandQuery(prompt, { filterGeneric: true });
+  const rawSet = new Set(rawTokens);
+  const synOnlySet = new Set(synonymTokens.filter(t => !rawSet.has(t)));
+  const asciiRawTokens = rawTokens.filter(t => /^[a-z0-9]/.test(t));
+
+  // Adaptive IDF & score gates so precision stays tight on both small (~10) and large (~500) shelves.
+  const maxPossibleIdf = Math.log(1 + Math.max(0.5, bm25Index.N - 0.5) / 1.5);
+  const rareIdfMin = Math.min(3.2, Math.max(1.2, maxPossibleIdf * 0.72));
+  const descIdfMin = Math.min(2.8, Math.max(1.0, maxPossibleIdf * 0.62));
+  const scoreScale = Math.min(1, maxPossibleIdf / 4.2);
+  const rareNameScoreMin = 16 * scoreScale;
+  const multiNameScoreMin = 14 * scoreScale;
+  const multiDescScoreMin = 16 * scoreScale;
+
   const ranked = [];
-  for (const row of rows) {
-    if (!row || row.stale || typeof row.name !== 'string' || !SAFE_SKILL_NAME_RE.test(row.name)) continue;
+  for (let i = 0; i < activeRows.length; i++) {
+    const row = activeRows[i];
+    const doc = bm25Index.docs[i];
     // Route normal Shelf skills OR skills hidden by frontmatter (`hidden: true`), so a
     // state/frontmatter drift never leaves a skill invisible to both catalog and router.
     const isShelfRoutable = row.tier === 'shelf' && !visibleCoreNames.has(row.name);
@@ -134,13 +146,48 @@ function selectSkills(prompt, rows, host, customRules = []) {
       lower === key
     );
     const ruleBoost = ruleBoosts.get(key) || 0;
-    const tagged = normalizeTags(row.tags).some(t => t.length >= 2 && !GENERIC_TOKENS.has(t) && hasWordBoundary(lower, t));
-    const parts = key.split(/[-_.]/).filter(t => tokens.has(t));
-    const desc = new Set(String(row.description || '').toLowerCase().match(/[a-z0-9-]+/g) || []);
-    const related = parts.length > 0 && [...tokens].some(t => t.length >= 4 && !parts.includes(t) && desc.has(t));
 
-    const score = explicit ? 120 : ruleBoost ? ruleBoost : tagged ? 75 : parts.length >= 2 ? 55 : related ? 48 : 0;
-    if (score && typeof row.path === 'string' && path.basename(row.path) === 'SKILL.md' && fs.existsSync(row.path)) {
+    let score = 0;
+    if (explicit) {
+      score = 120;
+    } else if (ruleBoost) {
+      score = ruleBoost;
+      // Use literal ASCII/technical tokens for intra-rule tie-breaking (avoids CJK-description bias vs English skills)
+      if (asciiRawTokens.length > 0) {
+        const bm25Raw = scoreDocumentBm25(doc, asciiRawTokens, bm25Index);
+        if (bm25Raw.score > 0) {
+          score += Math.min(35, Math.round(bm25Raw.score * 0.85));
+        }
+      }
+    } else if (row.upstreamHidden === true) {
+      // Upstream author-hidden (user-only) skills never surface via fuzzy auto-routing.
+      continue;
+    } else {
+      const tagged = normalizeTags(row.tags).some(t => t.length >= 2 && !GENERIC_TOKENS.has(t) && hasWordBoundary(lower, t));
+      if (tagged) {
+        score = 75;
+        if (asciiRawTokens.length > 0) {
+          const bm25Raw = scoreDocumentBm25(doc, asciiRawTokens, bm25Index);
+          if (bm25Raw.score > 0) {
+            score += Math.min(25, Math.round(bm25Raw.score * 0.7));
+          }
+        }
+      } else if (allTokens.length > 0) {
+        const bm25 = scoreDocumentBm25(doc, allTokens, bm25Index, {
+          synonymSet: synOnlySet,
+          synonymDiscount: 0.85,
+        });
+        const strongRareName = bm25.nameHits >= 1 && bm25.maxHitIdf >= rareIdfMin && bm25.score >= rareNameScoreMin;
+        const multiTermName = bm25.nameHits >= 1 && bm25.matchedTerms >= 2 && bm25.score >= multiNameScoreMin;
+        const strongMultiDesc = bm25.matchedTerms >= 3 && bm25.maxHitIdf >= descIdfMin && bm25.score >= multiDescScoreMin;
+        if (strongRareName || multiTermName || strongMultiDesc) {
+          const normalizedBm25 = bm25.score / Math.max(0.3, scoreScale);
+          score = Math.min(70, Math.round(32 + normalizedBm25 * 1.1));
+        }
+      }
+    }
+
+    if (score >= 45 && typeof row.path === 'string' && path.basename(row.path) === 'SKILL.md' && fs.existsSync(row.path)) {
       ranked.push({ key, explicit, score, row });
     }
   }
