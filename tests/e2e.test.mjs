@@ -870,3 +870,155 @@ it('v0.5.0: BM25F + built-in bilingual synonyms work in find & route with intra-
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+it('v0.6.0: --install-hooks registers reversible hooks across Codex, Claude, and Antigravity, passes doctor, executes live, and restores cleanly', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shelf-hooks-v060-'));
+  try {
+    const userHome = path.join(root, 'home');
+    const shelfHome = path.join(root, 'shelf');
+    const codexHome = path.join(userHome, '.codex');
+    const claudeHome = path.join(userHome, '.claude');
+    const agentsSkills = path.join(userHome, '.agents', 'skills');
+    fs.mkdirSync(path.join(userHome, '.gemini', 'config', 'plugins'), { recursive: true });
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(claudeHome, { recursive: true });
+
+    writeSkill(
+      agentsSkills,
+      'core-base',
+      '---\nname: core-base\ndescription: Core base skill.\n---\n'
+    );
+    writeSkill(
+      agentsSkills,
+      'observability-and-instrumentation',
+      '---\nname: observability-and-instrumentation\ndescription: OpenTelemetry tracing and Prometheus metrics instrumentation.\n---\n'
+    );
+
+    // Pre-existing user Codex hooks.json (must preserve SessionStart & existing UserPromptSubmit hook)
+    const origCodexHooks = {
+      description: 'User custom hooks',
+      hooks: {
+        SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command', command: 'echo session' }] }],
+        UserPromptSubmit: [{ matcher: '', hooks: [{ type: 'command', command: 'echo user-hook' }] }],
+      },
+    };
+    fs.writeFileSync(path.join(codexHome, 'hooks.json'), JSON.stringify(origCodexHooks, null, 2) + '\n', 'utf8');
+
+    // Pre-existing user Claude settings.json (must preserve model, env, PreToolUse)
+    const origClaudeSettings = {
+      model: 'claude-sonnet',
+      hooks: {
+        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo guard' }] }],
+      },
+    };
+    fs.writeFileSync(path.join(claudeHome, 'settings.json'), JSON.stringify(origClaudeSettings, null, 2) + '\n', 'utf8');
+
+    // 1. --dry-run --install-hooks mutates nothing
+    const dryRes = runCliCmd([
+      'apply', '--core', 'core-base', '--install-hooks', '--dry-run',
+      '--user-home', userHome, '--shelf-home', shelfHome,
+    ]);
+    assert.equal(dryRes.status, 0, dryRes.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(codexHome, 'hooks.json'), 'utf8')), origCodexHooks);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(claudeHome, 'settings.json'), 'utf8')), origClaudeSettings);
+    assert.equal(fs.existsSync(path.join(userHome, '.gemini', 'config', 'plugins', 'skill-shelf', 'hooks.json')), false);
+
+    // 2. apply --install-hooks installs hooks across all 3 hosts and backs up originals
+    const applyRes = runCliCmd([
+      'apply', '--core', 'core-base', '--install-hooks', '--json',
+      '--user-home', userHome, '--shelf-home', shelfHome,
+    ]);
+    assert.equal(applyRes.status, 0, applyRes.stderr);
+    const applyData = JSON.parse(applyRes.stdout);
+    assert.equal(applyData.installHooks, true);
+
+    const codexHooks = JSON.parse(fs.readFileSync(path.join(codexHome, 'hooks.json'), 'utf8'));
+    assert.equal(codexHooks.description, 'User custom hooks');
+    assert.equal(codexHooks.hooks.SessionStart.length, 1);
+    assert.equal(codexHooks.hooks.UserPromptSubmit.length, 2);
+    assert.equal(codexHooks.hooks.UserPromptSubmit[0].hooks[0].command, 'echo user-hook');
+    const codexCmd = codexHooks.hooks.UserPromptSubmit[1].hooks[0].command;
+    assert.match(codexCmd, /skill-shelf\.mjs"\s+route\s+--host\s+codex/);
+
+    const claudeSettings = JSON.parse(fs.readFileSync(path.join(claudeHome, 'settings.json'), 'utf8'));
+    assert.equal(claudeSettings.model, 'claude-sonnet');
+    assert.equal(claudeSettings.hooks.PreToolUse.length, 1);
+    assert.equal(claudeSettings.hooks.UserPromptSubmit.length, 1);
+    const claudeCmd = claudeSettings.hooks.UserPromptSubmit[0].hooks[0].command;
+    assert.match(claudeCmd, /skill-shelf\.mjs"\s+route\s+--host\s+claude/);
+
+    const agHooksPath = path.join(userHome, '.gemini', 'config', 'plugins', 'skill-shelf', 'hooks.json');
+    const agHooks = JSON.parse(fs.readFileSync(agHooksPath, 'utf8'));
+    const agCmd = agHooks['agent-skill-shelf-router'].PreInvocation[0].command;
+    assert.match(agCmd, /skill-shelf\.mjs"\s+route\s+--host\s+antigravity/);
+
+    // 3. Re-running apply is strictly idempotent (no duplicate hook entries)
+    const reapplyRes = runCliCmd([
+      'apply', '--core', 'core-base', '--install-hooks',
+      '--user-home', userHome, '--shelf-home', shelfHome,
+    ]);
+    assert.equal(reapplyRes.status, 0, reapplyRes.stderr);
+    const codexHooksAfterReapply = JSON.parse(fs.readFileSync(path.join(codexHome, 'hooks.json'), 'utf8'));
+    assert.equal(codexHooksAfterReapply.hooks.UserPromptSubmit.length, 2);
+
+    // 4. Execute each registered hook command live (matching runtime argv)
+    const runtimeCli = path.join(shelfHome, 'runtime', 'bin', 'skill-shelf.mjs');
+    const liveAg = spawnSync(process.execPath, [runtimeCli, 'route', '--host', 'antigravity', '--shelf-home', shelfHome], {
+      input: JSON.stringify({ lastUserInput: '帮我配置 OpenTelemetry 可观测性和链路追踪', conversationId: 'live-ag' }),
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(liveAg.status, 0, liveAg.stderr);
+    assert.match(JSON.parse(liveAg.stdout).injectSteps[0].systemMessage.systemMessage, /observability-and-instrumentation/);
+
+    const liveCodex = spawnSync(process.execPath, [runtimeCli, 'route', '--host', 'codex', '--shelf-home', shelfHome], {
+      input: JSON.stringify({ prompt: '帮我配置 OpenTelemetry 可观测性和链路追踪', session_id: 'live-codex' }),
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(liveCodex.status, 0, liveCodex.stderr);
+    assert.match(JSON.parse(liveCodex.stdout).hookSpecificOutput.additionalContext, /observability-and-instrumentation/);
+
+    // 5. doctor verifies prompt-hooks and catches missing hook file
+    const docOk = runCliCmd(['doctor', '--json', '--user-home', userHome, '--shelf-home', shelfHome]);
+    assert.equal(docOk.status, 0, docOk.stdout + docOk.stderr);
+    const docOkData = JSON.parse(docOk.stdout);
+    assert.equal(docOkData.checks.find(c => c.name === 'prompt-hooks').ok, true);
+
+    fs.rmSync(agHooksPath, { force: true });
+    const docMissing = runCliCmd(['doctor', '--json', '--user-home', userHome, '--shelf-home', shelfHome]);
+    assert.equal(docMissing.status, 1);
+    assert.equal(JSON.parse(docMissing.stdout).checks.find(c => c.name === 'prompt-hooks').ok, false);
+
+    // 6. apply --no-install-hooks cleanly removes managed hooks while preserving user hooks/settings
+    const removeRes = runCliCmd([
+      'apply', '--core', 'core-base', '--no-install-hooks',
+      '--user-home', userHome, '--shelf-home', shelfHome,
+    ]);
+    assert.equal(removeRes.status, 0, removeRes.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(codexHome, 'hooks.json'), 'utf8')), origCodexHooks);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(claudeHome, 'settings.json'), 'utf8')), origClaudeSettings);
+    assert.equal(fs.existsSync(agHooksPath), false);
+
+    // 7. Re-install hooks, then test brand-new file creation cleanup on restore
+    fs.rmSync(path.join(codexHome, 'hooks.json'), { force: true });
+    const reinstallRes = runCliCmd([
+      'apply', '--core', 'core-base', '--install-hooks',
+      '--user-home', userHome, '--shelf-home', shelfHome,
+    ]);
+    assert.equal(reinstallRes.status, 0, reinstallRes.stderr);
+    assert.equal(fs.existsSync(path.join(codexHome, 'hooks.json')), true);
+
+    const restoreRes = runCliCmd([
+      'restore', '--purge-home', '--user-home', userHome, '--shelf-home', shelfHome,
+    ]);
+    assert.equal(restoreRes.status, 0, restoreRes.stderr);
+    // File created from scratch by --install-hooks is deleted cleanly on restore
+    assert.equal(fs.existsSync(path.join(codexHome, 'hooks.json')), false);
+    // Pre-existing Claude settings.json is preserved verbatim with managed hook removed
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(claudeHome, 'settings.json'), 'utf8')), origClaudeSettings);
+    assert.equal(fs.existsSync(path.join(userHome, '.gemini', 'config', 'plugins', 'skill-shelf')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -48,7 +48,9 @@ function parseArgs(argv) {
       arg === '--export' ||
       arg === '--no-sync' ||
       arg === '--check' ||
-      arg === '--antigravity-hide-agents'
+      arg === '--antigravity-hide-agents' ||
+      arg === '--install-hooks' ||
+      arg === '--no-install-hooks'
     ) {
       flags[arg.slice(2)] = true;
     } else if (arg.startsWith('--') && i + 1 < argv.length) {
@@ -99,6 +101,8 @@ Common Options:
   --max-core <n>             Max auto-selected Core skills when --core is omitted (default: 30)
   --codex-budget <n>         Codex [skills].max_context_tokens (default: 8000, max: 10000)
   --antigravity-hide-agents  Opt-in: write disable-model-invocation: true to non-core ~/.agents/skills (reversible via restore)
+  --install-hooks            Opt-in: register zero-LLM prompt routing hooks in configured hosts (backed up & reversible via restore)
+  --no-install-hooks         Remove previously installed managed prompt routing hooks on apply
   --no-sync                  Skip automatic incremental sync before find
   --check                    With sync: dry-run and exit 1 if catalog or config drift is detected
   --quiet, -q                Suppress routine sync output
@@ -179,16 +183,31 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
       : Boolean(prevConfig?.antigravityHideAgents);
   let antigravityHiddenAgentsPaths = prevManagedHiddenPaths;
   const prevHiddenKey = JSON.stringify([...prevManagedHiddenPaths].sort());
+  const installHooks =
+    options.installHooks !== undefined
+      ? Boolean(options.installHooks)
+      : Boolean(prevConfig?.installHooks);
+  const removeHooks = options.installHooks === false;
+  const createdHookFilesSet = new Set(prevConfig?.createdHookFiles || []);
   const hostResults = [];
 
   for (const host of hosts) {
     if (host === 'codex') {
-      hostResults.push(
-        applyCodex(env, scanResult, coreSet, { ...options, backupDir, codexBudget })
-      );
+      const res = applyCodex(env, scanResult, coreSet, {
+        ...options,
+        backupDir,
+        codexBudget,
+        installHooks,
+        removeHooks,
+        createdHookFiles: [...createdHookFilesSet],
+      });
+      if (res.createdHookFile) createdHookFilesSet.add(res.createdHookFile);
+      if (removeHooks) createdHookFilesSet.delete(res.hooksPath.replace(/\\/g, '/'));
+      hostResults.push(res);
     } else if (host === 'antigravity') {
       const res = applyAntigravity(env, scanResult, coreSet, {
         ...options,
+        installHooks,
         antigravityHideAgents,
         antigravityHiddenAgentsPaths,
       });
@@ -199,8 +218,13 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
         ...options,
         backupDir,
         claudeManagedCopies,
+        installHooks,
+        removeHooks,
+        createdHookFiles: [...createdHookFilesSet],
       });
       claudeManagedCopies = res.claudeManagedCopies;
+      if (res.createdHookFile) createdHookFilesSet.add(res.createdHookFile);
+      if (removeHooks) createdHookFilesSet.delete(res.settingsPath.replace(/\\/g, '/'));
       hostResults.push(res);
     }
   }
@@ -226,6 +250,8 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
     claudeManagedCopies,
     antigravityHideAgents,
     antigravityHiddenAgentsPaths,
+    installHooks,
+    createdHookFiles: installHooks ? [...createdHookFilesSet].sort() : [],
     updatedAt: new Date().toISOString(),
   };
 
@@ -237,6 +263,7 @@ function syncHostsAndCatalog(env, scanResult, hosts, coreSkills, options = {}) {
     dryRun: Boolean(options.dryRun),
     hosts,
     codexBudget,
+    installHooks,
     coreCount: nextConfig.coreSkills.length,
     shelfCount: finalCatalogRows.filter(r => r.tier !== 'core').length,
     totalCatalogEntries: finalCatalogRows.length,
@@ -357,10 +384,16 @@ function cmdApply(env, flags) {
     throw new Error('No supported host directories found and --hosts was not specified.');
   }
   const coreSkills = parseCoreSelection(flags, scan);
+  const installHooksFlag = flags['install-hooks']
+    ? true
+    : flags['no-install-hooks']
+      ? false
+      : undefined;
   const result = syncHostsAndCatalog(env, scan, hosts, coreSkills, {
     dryRun: Boolean(flags['dry-run']),
     codexBudget: flags['codex-budget'],
     antigravityHideAgents: flags['antigravity-hide-agents'] ? true : undefined,
+    installHooks: installHooksFlag,
   });
 
   if (flags.json) {
@@ -369,7 +402,7 @@ function cmdApply(env, flags) {
   }
 
   console.log(
-    `${result.dryRun ? '[DRY-RUN] ' : ''}Applied agent-skill-shelf: hosts=[${result.hosts.join(', ')}], core=${result.coreCount}, shelf=${result.shelfCount}, codexBudget=${result.codexBudget}`
+    `${result.dryRun ? '[DRY-RUN] ' : ''}Applied agent-skill-shelf: hosts=[${result.hosts.join(', ')}], core=${result.coreCount}, shelf=${result.shelfCount}, codexBudget=${result.codexBudget}, installHooks=${result.installHooks}`
   );
   const agyResult = result.hostResults.find(h => h.host === 'antigravity');
   if (agyResult?.upstreamHiddenCoreConflicts?.length > 0) {
@@ -631,8 +664,9 @@ function cmdRestore(env, flags) {
   const dryRun = Boolean(flags['dry-run']);
   const results = [];
 
+  const createdHookFiles = cfg?.createdHookFiles || [];
   for (const host of hosts) {
-    if (host === 'codex') results.push(restoreCodex(env, { dryRun }));
+    if (host === 'codex') results.push(restoreCodex(env, { dryRun, createdHookFiles }));
     else if (host === 'antigravity') {
       results.push(
         restoreAntigravity(env, {
@@ -641,7 +675,7 @@ function cmdRestore(env, flags) {
         })
       );
     } else if (host === 'claude') {
-      results.push(restoreClaude(env, cfg?.claudeManagedCopies || [], { dryRun }));
+      results.push(restoreClaude(env, cfg?.claudeManagedCopies || [], { dryRun, createdHookFiles }));
     }
   }
 

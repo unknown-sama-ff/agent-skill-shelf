@@ -56,9 +56,9 @@ Your agent will run a read-only `audit` first, present the numbers and suggested
 
 | Host | How `apply` Works | How `restore` Works |
 | --- | --- | --- |
-| **Codex** | Writes a managed `# AGENT_SKILL_SHELF_START` block to `~/.codex/config.toml` (`max_context_tokens = 8000` within Codex's 10,000 cap + `enabled = false` for Shelf & shadowed duplicates, self-healing stray UI-written rules) + routing rule in `~/.codex/AGENTS.md` | Strips only the managed blocks; leaves all custom settings & skills intact |
-| **Antigravity** | Creates an isolated plugin at `~/.gemini/config/plugins/skill-shelf/` with Core skill copies (skipping enabled-plugin collisions while ignoring `enabled: false` plugins) + `always_on` routing rule; optional `--antigravity-hide-agents` hides non-core `~/.agents/skills` via reversible `disable-model-invocation: true` to stay within Antigravity's 20,000-token extensions cap | Deletes the `skill-shelf` plugin directory and reverts any managed `disable-model-invocation: true` flags (preserving upstream `user-only` skills) |
-| **Claude Code** | Appends a managed `<!-- AGENT_SKILL_SHELF_START -->` routing rule to `~/.claude/CLAUDE.md`; tracks only skills explicitly copied via `enable` | Removes the managed block from `CLAUDE.md` and only copies created by `skill-shelf` |
+| **Codex** | Writes a managed `# AGENT_SKILL_SHELF_START` block to `~/.codex/config.toml` (`max_context_tokens = 8000` within Codex's 10,000 cap + `enabled = false` for Shelf & shadowed duplicates, self-healing stray UI-written rules) + routing rule in `~/.codex/AGENTS.md`; optional `--install-hooks` safely merges a `UserPromptSubmit` entry into `~/.codex/hooks.json` | Strips only the managed blocks & managed `hooks.json` entry; leaves all custom settings, other hooks & skills intact |
+| **Antigravity** | Creates an isolated plugin at `~/.gemini/config/plugins/skill-shelf/` with Core skill copies (skipping enabled-plugin collisions while ignoring `enabled: false` plugins) + `always_on` routing rule; optional `--antigravity-hide-agents` hides non-core `~/.agents/skills` via reversible `disable-model-invocation: true`, and optional `--install-hooks` writes a `PreInvocation` `hooks.json` inside the plugin | Deletes the `skill-shelf` plugin directory (including plugin `hooks.json`) and reverts any managed `disable-model-invocation: true` flags (preserving upstream `user-only` skills) |
+| **Claude Code** | Appends a managed `<!-- AGENT_SKILL_SHELF_START -->` routing rule to `~/.claude/CLAUDE.md`; tracks only skills explicitly copied via `enable`; optional `--install-hooks` safely merges a `UserPromptSubmit` entry into `~/.claude/settings.json` | Removes the managed block from `CLAUDE.md`, strips only the managed hook entry from `settings.json`, and deletes only copies created by `skill-shelf` |
 
 ---
 
@@ -80,9 +80,9 @@ node bin/skill-shelf.mjs audit
 # 2. Preview deployment without writing anything
 node bin/skill-shelf.mjs apply --dry-run
 
-# 3. Deploy with auto-selected Core (default max 30) or explicit list & budgets
-node bin/skill-shelf.mjs apply --max-core 30 --codex-budget 8000
-node bin/skill-shelf.mjs apply --hosts codex,antigravity --core "api-design,python-testing" --antigravity-hide-agents
+# 3. Deploy with auto-selected Core (default max 30) or explicit list, budgets & optional auto-routing hooks
+node bin/skill-shelf.mjs apply --max-core 30 --codex-budget 8000 --install-hooks
+node bin/skill-shelf.mjs apply --hosts codex,antigravity --core "api-design,python-testing" --antigravity-hide-agents --install-hooks
 
 # 4. Incrementally sync newly installed skills into Shelf + Codex config (idempotent, safe for cron / Task Scheduler)
 node bin/skill-shelf.mjs sync
@@ -130,16 +130,33 @@ All end-to-end tests run inside isolated temporary directories via `--user-home`
 
 ## Optional prompt routing (v0.4.0+)
 
+> **v0.6.0**: Added opt-in `--install-hooks` / `--no-install-hooks` to `apply` to automatically (and reversibly, with backups) register the zero-LLM prompt router in `~/.codex/hooks.json` (`UserPromptSubmit`), `~/.claude/settings.json` (`hooks.UserPromptSubmit`), and `~/.gemini/config/plugins/skill-shelf/hooks.json` (`PreInvocation`); `doctor` now verifies registered hooks (`prompt-hooks`), and `restore` strips managed hook entries before deleting the runtime.
+>
 > **v0.5.0**: Upgraded `find` and `route` to a shared zero-dependency **BM25F + English stemming + built-in bilingual (Chinese ↔ English) synonym engine** (`src/bm25.mjs`), added adaptive IDF/score precision gates for standalone BM25 auto-routing with zero false positives on generic dev prompts, added ASCII literal BM25 tie-breaking inside multi-skill `route-rules.json` / tag matches, and protected `upstreamHidden` (`user-only`) skills from fuzzy auto-routing.
 >
 > **v0.4.1**: Fixed hidden-flag drift blind spots in `route` (`hidden: true` fallback), fixed Antigravity `enable` copying stale `disable-model-invocation: true` flags into Core plugins, added quoted/commented YAML flag parsing, added local `<shelfHome>/route-rules.json`, and expanded `doctor` / `sync --check` checks.
 
-After `apply`, register **one** command in your host's hook settings. Replace the runtime path with its absolute path. Use `--shelf-home` for a custom shelf.
+### Automatic installation (recommended, v0.6.0+)
 
-| Event | Command |
-| --- | --- |
-| Claude Code or Codex UserPromptSubmit | `node "<runtime>/bin/skill-shelf.mjs" route --host claude` (use `codex` for Codex) |
-| Antigravity first invocation | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity` |
+Pass `--install-hooks` during `apply` (existing `hooks.json` / `settings.json` files are backed up first and non-destructively merged; other hooks and settings are untouched):
+
+```bash
+node bin/skill-shelf.mjs apply --install-hooks
+# Later disable hooks only (keeps Core/Shelf intact):
+node bin/skill-shelf.mjs apply --no-install-hooks
+```
+
+`restore` automatically removes managed hook entries from all hosts before removing the runtime.
+
+### Manual hook registration
+
+If you prefer registering hooks manually after `apply`, add **one** command to your host's hook settings (replace `<runtime>` and `<shelfHome>` with absolute paths):
+
+| Event | Config file | Command |
+| --- | --- | --- |
+| Codex `UserPromptSubmit` | `~/.codex/hooks.json` | `node "<runtime>/bin/skill-shelf.mjs" route --host codex --shelf-home "<shelfHome>"` |
+| Claude Code `UserPromptSubmit` | `~/.claude/settings.json` | `node "<runtime>/bin/skill-shelf.mjs" route --host claude --shelf-home "<shelfHome>"` |
+| Antigravity `PreInvocation` | `~/.gemini/config/plugins/skill-shelf/hooks.json` | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity --shelf-home "<shelfHome>"` |
 
 The hook reads one JSON payload from stdin and returns JSON on stdout. It suggests up to three Shelf paths using explicit skill names (including non-ASCII names), optional `<shelfHome>/route-rules.json` regex rules (with intra-rule BM25 tie-breaking), local tags, and precision-gated BM25F + built-in bilingual synonym matching:
 

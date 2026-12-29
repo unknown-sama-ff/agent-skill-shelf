@@ -20,6 +20,183 @@ export const DEFAULT_CODEX_BUDGET = 8000;
 export const MAX_CODEX_BUDGET = 10000;
 export const ANTIGRAVITY_EXTENSIONS_BUDGET = 20000;
 export const ANTIGRAVITY_BUDGET_WARN_RATIO = 0.75;
+export const ANTIGRAVITY_HOOK_KEY = 'agent-skill-shelf-router';
+
+const MANAGED_ROUTE_CMD_RE = /skill-shelf\.mjs["']?\s+route\s+--host\s+(codex|claude|antigravity)\b/i;
+
+/**
+ * Build the self-contained hook command invoking the shelf runtime router.
+ * Always passes --shelf-home so custom shelf locations work regardless of hook env vars.
+ * @param {object} env
+ * @param {'codex'|'claude'|'antigravity'} host
+ * @returns {string}
+ */
+export function buildRouteHookCommand(env, host) {
+  return `node "${toPosix(env.runtimeCliPath)}" route --host ${host} --shelf-home "${toPosix(env.shelfHome)}"`;
+}
+
+/**
+ * Detect whether a hook command string is managed by agent-skill-shelf.
+ * @param {unknown} command
+ * @param {string} [host]
+ * @returns {boolean}
+ */
+export function isManagedRouteHookCommand(command, host = null) {
+  if (typeof command !== 'string') return false;
+  const m = command.match(MANAGED_ROUTE_CMD_RE);
+  if (!m) return false;
+  return !host || m[1].toLowerCase() === host.toLowerCase();
+}
+
+function readJsonObject(filePath, label) {
+  if (!fs.existsSync(filePath)) return { existed: false, data: {} };
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  if (!raw.trim()) return { existed: true, data: {} };
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Refusing to modify invalid JSON in ${label} (${filePath}): ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Expected a JSON object in ${label} (${filePath}).`);
+  }
+  return { existed: true, data: parsed };
+}
+
+function stripManagedUserPromptSubmit(rootObj, host) {
+  if (!rootObj.hooks || typeof rootObj.hooks !== 'object' || Array.isArray(rootObj.hooks)) {
+    return { removedCount: 0 };
+  }
+  const groups = rootObj.hooks.UserPromptSubmit;
+  if (!Array.isArray(groups)) return { removedCount: 0 };
+
+  let removedCount = 0;
+  const nextGroups = [];
+  for (const group of groups) {
+    if (!group || typeof group !== 'object' || !Array.isArray(group.hooks)) {
+      nextGroups.push(group);
+      continue;
+    }
+    const keptHandlers = [];
+    let groupRemoved = 0;
+    for (const h of group.hooks) {
+      if (h && typeof h === 'object' && isManagedRouteHookCommand(h.command, host)) {
+        groupRemoved += 1;
+        removedCount += 1;
+      } else {
+        keptHandlers.push(h);
+      }
+    }
+    if (groupRemoved > 0 && keptHandlers.length === 0) {
+      continue;
+    }
+    nextGroups.push(groupRemoved > 0 ? { ...group, hooks: keptHandlers } : group);
+  }
+
+  if (removedCount > 0) {
+    if (nextGroups.length === 0) {
+      delete rootObj.hooks.UserPromptSubmit;
+      if (Object.keys(rootObj.hooks).length === 0) {
+        delete rootObj.hooks;
+      }
+    } else {
+      rootObj.hooks.UserPromptSubmit = nextGroups;
+    }
+  }
+  return { removedCount };
+}
+
+function upsertUserPromptSubmitHook(filePath, host, handler, options = {}) {
+  const { existed, data } = readJsonObject(filePath, `${host} hooks`);
+  const next = structuredClone(data);
+  stripManagedUserPromptSubmit(next, host);
+  if (!next.hooks || typeof next.hooks !== 'object' || Array.isArray(next.hooks)) {
+    next.hooks = {};
+  }
+  if (!Array.isArray(next.hooks.UserPromptSubmit)) {
+    next.hooks.UserPromptSubmit = [];
+  }
+  next.hooks.UserPromptSubmit.push({
+    matcher: '',
+    hooks: [handler],
+  });
+
+  const serialized = `${JSON.stringify(next, null, 2)}\n`;
+  const prevRaw = existed ? fs.readFileSync(filePath, 'utf8') : null;
+  const changed = prevRaw !== serialized;
+
+  if (!options.dryRun && changed) {
+    if (options.backupDir && existed) {
+      backupFile(filePath, options.backupDir, options.userHome);
+    }
+    atomicWriteFile(filePath, serialized);
+  }
+
+  return {
+    changed,
+    created: !existed,
+    filePath,
+  };
+}
+
+function removeUserPromptSubmitHook(filePath, host, options = {}) {
+  if (!fs.existsSync(filePath)) return { changed: false, deleted: false, filePath };
+  const { data } = readJsonObject(filePath, `${host} hooks`);
+  const next = structuredClone(data);
+  const { removedCount } = stripManagedUserPromptSubmit(next, host);
+  if (removedCount === 0) return { changed: false, deleted: false, filePath };
+
+  const createdSet = new Set((options.createdHookFiles || []).map(p => normPath(p)));
+  const shouldDelete = Object.keys(next).length === 0 && createdSet.has(normPath(filePath));
+
+  if (!options.dryRun) {
+    if (shouldDelete) {
+      fs.rmSync(filePath, { force: true });
+    } else {
+      atomicWriteFile(filePath, `${JSON.stringify(next, null, 2)}\n`);
+    }
+  }
+  return { changed: true, deleted: shouldDelete, filePath };
+}
+
+function findManagedUserPromptSubmitCommands(filePath, host) {
+  if (!fs.existsSync(filePath)) return { exists: false, validJson: true, commands: [] };
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    return { exists: true, validJson: false, error: err.message, commands: [] };
+  }
+  const groups = parsed?.hooks?.UserPromptSubmit;
+  if (!Array.isArray(groups)) return { exists: true, validJson: true, commands: [] };
+  const commands = [];
+  for (const group of groups) {
+    if (!Array.isArray(group?.hooks)) continue;
+    for (const h of group.hooks) {
+      if (isManagedRouteHookCommand(h?.command, host)) {
+        commands.push(h.command);
+      }
+    }
+  }
+  return { exists: true, validJson: true, commands };
+}
+
+function findManagedAntigravityCommands(filePath) {
+  if (!fs.existsSync(filePath)) return { exists: false, validJson: true, commands: [] };
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    return { exists: true, validJson: false, error: err.message, commands: [] };
+  }
+  const handlers = parsed?.[ANTIGRAVITY_HOOK_KEY]?.PreInvocation;
+  if (!Array.isArray(handlers)) return { exists: true, validJson: true, commands: [] };
+  const commands = handlers
+    .filter(h => isManagedRouteHookCommand(h?.command, 'antigravity'))
+    .map(h => h.command);
+  return { exists: true, validJson: true, commands };
+}
 
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -319,6 +496,30 @@ export function applyCodex(env, scanResult, coreSet, options = {}) {
     }
   }
 
+  let hookResult = { changed: false, created: false, filePath: env.codexHooksPath };
+  if (!options.skipHooks) {
+    if (options.installHooks) {
+      hookResult = upsertUserPromptSubmitHook(
+        env.codexHooksPath,
+        'codex',
+        {
+          type: 'command',
+          command: buildRouteHookCommand(env, 'codex'),
+          timeout: 5,
+          statusMessage: 'Checking local on-demand skills',
+          additionalContextLimit: 1000,
+        },
+        { dryRun: options.dryRun, backupDir: options.backupDir, userHome: env.userHome }
+      );
+    } else if (options.removeHooks) {
+      const removed = removeUserPromptSubmitHook(env.codexHooksPath, 'codex', {
+        dryRun: options.dryRun,
+        createdHookFiles: options.createdHookFiles,
+      });
+      hookResult = { changed: removed.changed, created: false, deleted: removed.deleted, filePath: env.codexHooksPath };
+    }
+  }
+
   return {
     host: 'codex',
     hiddenEntriesCount: hiddenEntries.length,
@@ -326,13 +527,16 @@ export function applyCodex(env, scanResult, coreSet, options = {}) {
     strippedStrayRules: strippedCount,
     configChanged,
     agentsMdChanged,
+    hooksChanged: hookResult.changed,
+    createdHookFile: hookResult.created ? toPosix(env.codexHooksPath) : null,
     configPath: env.codexConfigPath,
     agentsMdPath: env.codexAgentsMdPath,
+    hooksPath: env.codexHooksPath,
   };
 }
 
 /**
- * Restore Codex config.toml and AGENTS.md by stripping managed blocks only.
+ * Restore Codex config.toml, AGENTS.md, and managed hooks.json entry by stripping managed blocks only.
  * @param {object} env
  * @param {object} [options]
  * @returns {object}
@@ -353,7 +557,14 @@ export function restoreCodex(env, options = {}) {
       }
     }
   }
-  return { host: 'codex', modifiedFiles: changed };
+  const hookRes = removeUserPromptSubmitHook(env.codexHooksPath, 'codex', {
+    dryRun: options.dryRun,
+    createdHookFiles: options.createdHookFiles,
+  });
+  if (hookRes.changed) {
+    changed.push(env.codexHooksPath);
+  }
+  return { host: 'codex', modifiedFiles: changed, deletedHookFile: hookRes.deleted ? env.codexHooksPath : null };
 }
 
 function acquireSyncLock(lockPath) {
@@ -469,6 +680,7 @@ export function syncShelfIncremental(env, options = {}) {
         dryRun,
         codexBudget: targetBudget,
         skipAgentsMd: true,
+        skipHooks: true,
       });
     }
 
@@ -902,6 +1114,24 @@ export function applyAntigravity(env, scanResult, coreSet, options = {}) {
     const ruleContent = `---\ntrigger: always_on\n---\n\n${renderRoutingRule(env)}\n`;
     fs.writeFileSync(path.join(pluginDir, 'rules', 'skill-shelf.md'), ruleContent, 'utf8');
 
+    const hooksJsonPath = env.antigravityHooksPath || path.join(pluginDir, 'hooks.json');
+    if (options.installHooks) {
+      const hooksDoc = {
+        [ANTIGRAVITY_HOOK_KEY]: {
+          PreInvocation: [
+            {
+              type: 'command',
+              command: buildRouteHookCommand(env, 'antigravity'),
+              timeout: 5,
+            },
+          ],
+        },
+      };
+      atomicWriteFile(hooksJsonPath, `${JSON.stringify(hooksDoc, null, 2)}\n`);
+    } else if (fs.existsSync(hooksJsonPath)) {
+      fs.rmSync(hooksJsonPath, { force: true });
+    }
+
     const managerDir = path.join(pluginSkillsDir, 'skill-shelf-manager');
     fs.mkdirSync(managerDir, { recursive: true });
     fs.writeFileSync(path.join(managerDir, 'SKILL.md'), buildManagerSkillMarkdown(env), 'utf8');
@@ -933,6 +1163,8 @@ export function applyAntigravity(env, scanResult, coreSet, options = {}) {
     syncedSkills: synced,
     skippedCollisions,
     normalized,
+    installHooks: Boolean(options.installHooks),
+    hooksPath: env.antigravityHooksPath || path.join(pluginDir, 'hooks.json'),
     hideAgentsFrontmatter: Boolean(options.antigravityHideAgents),
     antigravityHiddenAgentsPaths: hiddenAgentsResult.managedHiddenPaths,
     hiddenAgentsNow: hiddenAgentsResult.hiddenNow,
@@ -1028,15 +1260,40 @@ export function applyClaude(env, scanResult, coreSet, options = {}) {
     }
   }
 
+  let hookResult = { changed: false, created: false, filePath: env.claudeSettingsPath };
+  if (!options.skipHooks) {
+    if (options.installHooks) {
+      hookResult = upsertUserPromptSubmitHook(
+        env.claudeSettingsPath,
+        'claude',
+        {
+          type: 'command',
+          command: buildRouteHookCommand(env, 'claude'),
+          timeout: 5,
+        },
+        { dryRun: options.dryRun, backupDir: options.backupDir, userHome: env.userHome }
+      );
+    } else if (options.removeHooks) {
+      const removed = removeUserPromptSubmitHook(env.claudeSettingsPath, 'claude', {
+        dryRun: options.dryRun,
+        createdHookFiles: options.createdHookFiles,
+      });
+      hookResult = { changed: removed.changed, created: false, deleted: removed.deleted, filePath: env.claudeSettingsPath };
+    }
+  }
+
   return {
     host: 'claude',
     claudeMdPath: env.claudeMdPath,
+    settingsPath: env.claudeSettingsPath,
+    hooksChanged: hookResult.changed,
+    createdHookFile: hookResult.created ? toPosix(env.claudeSettingsPath) : null,
     claudeManagedCopies: [...nextManaged].sort(),
   };
 }
 
 /**
- * Restore Claude Code CLAUDE.md and remove ONLY copies created by skill-shelf enable.
+ * Restore Claude Code CLAUDE.md, managed settings.json hook entry, and ONLY copies created by skill-shelf enable.
  * @param {object} env
  * @param {Array<string>} managedCopies
  * @param {object} [options]
@@ -1057,6 +1314,14 @@ export function restoreClaude(env, managedCopies = [], options = {}) {
     }
   }
 
+  const hookRes = removeUserPromptSubmitHook(env.claudeSettingsPath, 'claude', {
+    dryRun: options.dryRun,
+    createdHookFiles: options.createdHookFiles,
+  });
+  if (hookRes.changed) {
+    modifiedFiles.push(env.claudeSettingsPath);
+  }
+
   for (const skillName of managedCopies) {
     const destSkillDir = path.join(env.claudeSkills, skillName);
     if (fs.existsSync(destSkillDir)) {
@@ -1067,7 +1332,12 @@ export function restoreClaude(env, managedCopies = [], options = {}) {
     }
   }
 
-  return { host: 'claude', modifiedFiles, removedCopies };
+  return {
+    host: 'claude',
+    modifiedFiles,
+    removedCopies,
+    deletedHookFile: hookRes.deleted ? env.claudeSettingsPath : null,
+  };
 }
 
 /**
@@ -1282,6 +1552,45 @@ export function runDoctorChecks(env) {
       name: 'host-claude',
       ok: mdOk,
       detail: `CLAUDE.md managed=${mdOk}`,
+    });
+  }
+
+  // Prompt routing hook health check (mandatory when installHooks=true; also validates any detected managed hooks)
+  const expectedRuntimePosix = toPosix(env.runtimeCliPath);
+  const hookCheckIssues = [];
+  const hookActiveHosts = [];
+  for (const host of hosts) {
+    const res =
+      host === 'codex'
+        ? findManagedUserPromptSubmitCommands(env.codexHooksPath, 'codex')
+        : host === 'claude'
+          ? findManagedUserPromptSubmitCommands(env.claudeSettingsPath, 'claude')
+          : host === 'antigravity'
+            ? findManagedAntigravityCommands(env.antigravityHooksPath || path.join(env.antigravityPluginDir, 'hooks.json'))
+            : null;
+    if (!res) continue;
+    if (!res.validJson) {
+      hookCheckIssues.push(`${host}: invalid JSON (${res.error})`);
+      continue;
+    }
+    if (res.commands.length > 0) {
+      hookActiveHosts.push(host);
+      const pointsToRuntime = res.commands.some(cmd => cmd.replace(/\\/g, '/').includes(expectedRuntimePosix));
+      if (!pointsToRuntime || !fs.existsSync(env.runtimeCliPath)) {
+        hookCheckIssues.push(`${host}: managed hook does not point to existing runtime CLI`);
+      }
+    } else if (cfg?.installHooks) {
+      hookCheckIssues.push(`${host}: missing managed prompt routing hook`);
+    }
+  }
+  if (cfg?.installHooks || hookActiveHosts.length > 0 || hookCheckIssues.length > 0) {
+    checks.push({
+      name: 'prompt-hooks',
+      ok: hookCheckIssues.length === 0,
+      detail:
+        hookCheckIssues.length === 0
+          ? `Managed prompt routing hooks verified for [${hookActiveHosts.join(', ')}]`
+          : hookCheckIssues.join('; '),
     });
   }
 

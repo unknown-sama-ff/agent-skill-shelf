@@ -56,9 +56,9 @@
 
 | 宿主 | `apply` 行为 | `restore` 还原方式 |
 | --- | --- | --- |
-| **Codex** | 在 `~/.codex/config.toml` 写入带标记的 `# AGENT_SKILL_SHELF_START` 托管块（自动设置合理预算 `max_context_tokens = 8000`，为非核心及重复副本写入 `enabled = false`，并自动自愈 UI 剥离注释后的游离规则），同时在 `~/.codex/AGENTS.md` 注入路由规则 | 仅剥离托管标记块，完整保留原有配置与全部技能文件 |
-| **Antigravity** | 生成可独立开关的插件 `~/.gemini/config/plugins/skill-shelf/`，仅同步 Core 技能副本（自动忽略 `config.json` 中 `enabled: false` 的禁用插件）并注入 `always_on` 路由规则；可选 `--antigravity-hide-agents` 为非核心 `~/.agents/skills` 写入可逆的 `disable-model-invocation: true`，防止撑爆 Antigravity 20,000 Token 扩展预算 | 删除 `skill-shelf` 插件目录，并精准还原由本工具写入的 `disable-model-invocation: true`（保留上游自带隐藏的 `user-only` 技能） |
-| **Claude Code** | 在 `~/.claude/CLAUDE.md` 注入按需路由块，并仅追踪由 `skill-shelf enable` 跨目录复制进来的技能副本 | 移除 `CLAUDE.md` 托管块，仅清理工具创建的副本，绝不碰用户原有技能 |
+| **Codex** | 在 `~/.codex/config.toml` 写入带标记的 `# AGENT_SKILL_SHELF_START` 托管块（自动设置合理预算 `max_context_tokens = 8000`，为非核心及重复副本写入 `enabled = false`，并自动自愈 UI 剥离注释后的游离规则），同时在 `~/.codex/AGENTS.md` 注入路由规则；可选 `--install-hooks` 无损合并 `UserPromptSubmit` 钩子至 `~/.codex/hooks.json` | 仅剥离托管标记块与托管的 `hooks.json` 条目，完整保留原有配置、其他钩子与全部技能文件 |
+| **Antigravity** | 生成可独立开关的插件 `~/.gemini/config/plugins/skill-shelf/`，仅同步 Core 技能副本（自动忽略 `config.json` 中 `enabled: false` 的禁用插件）并注入 `always_on` 路由规则；可选 `--antigravity-hide-agents` 为非核心 `~/.agents/skills` 写入可逆的 `disable-model-invocation: true`，可选 `--install-hooks` 在插件内写入 `PreInvocation` `hooks.json` | 删除 `skill-shelf` 插件目录（含插件内 `hooks.json`），并精准还原由本工具写入的 `disable-model-invocation: true`（保留上游自带隐藏的 `user-only` 技能） |
+| **Claude Code** | 在 `~/.claude/CLAUDE.md` 注入按需路由块，仅追踪由 `skill-shelf enable` 跨目录复制进来的技能副本；可选 `--install-hooks` 无损合并 `UserPromptSubmit` 钩子至 `~/.claude/settings.json` | 移除 `CLAUDE.md` 托管块、仅清理 `settings.json` 中本工具写入的钩子条目与工具创建的副本，绝不碰用户原有配置与技能 |
 
 ---
 
@@ -80,9 +80,9 @@ node bin/skill-shelf.mjs audit
 # 2. 预览部署效果（不写任何文件）
 node bin/skill-shelf.mjs apply --dry-run
 
-# 3. 执行部署（自动精选 Core 或显式指定 Core 列表；Antigravity 若 ~/.agents/skills 过多可加 --antigravity-hide-agents）
-node bin/skill-shelf.mjs apply --max-core 30 --codex-budget 8000
-node bin/skill-shelf.mjs apply --hosts codex,antigravity --core "api-design,python-testing" --antigravity-hide-agents
+# 3. 执行部署（自动精选 Core 或显式指定 Core；加 --install-hooks 可一键无损注册三宿主自动路由钩子）
+node bin/skill-shelf.mjs apply --max-core 30 --codex-budget 8000 --install-hooks
+node bin/skill-shelf.mjs apply --hosts codex,antigravity --core "api-design,python-testing" --antigravity-hide-agents --install-hooks
 
 # 4. 增量同步磁盘新增技能到 Shelf 与 Codex 禁用规则（幂等、适合定时任务后台每 5 分钟运行）
 node bin/skill-shelf.mjs sync
@@ -130,16 +130,33 @@ npm test
 
 ## 可选的提示词路由（v0.4.0+）
 
+> **v0.6.0**：`apply` 新增可选 `--install-hooks` / `--no-install-hooks` 开关，自动（带备份、无损合并）向 `~/.codex/hooks.json`（`UserPromptSubmit`）、`~/.claude/settings.json`（`hooks.UserPromptSubmit`）及 `~/.gemini/config/plugins/skill-shelf/hooks.json`（`PreInvocation`）注册零 LLM 自动路由钩子；`doctor` 新增 `prompt-hooks` 健康检查，`restore` 会在删除运行目录前自动精准移除托管钩子。
+>
 > **v0.5.0**：`find` 与 `route` 统一升级为零依赖 **BM25F + 英文词干 + 内置中英双语同义词检索引擎**（`src/bm25.mjs`），为独立 BM25 自动路由增加按技能库规模自适应的 IDF/分数精度闸门（零误触发常规开发提问），新增自定义规则/标签命中后的 ASCII 字面量 BM25 组内重排，并保护上游隐藏（`upstreamHidden`）技能不被模糊自动路由误召回。
 >
 > **v0.4.1**：修复 `route` 在状态/frontmatter 漂移时的盲区（兼容 `hidden: true` 兜底），修复 Antigravity `enable` 时先复制再清 flag 导致插件内副本仍被隐藏的 bug，兼容带引号/注释的 YAML 隐藏标记，新增纯本地可选 `<shelfHome>/route-rules.json`，并增强 `doctor` 与 `sync --check` 自检。
 
-执行 `apply` 后，在宿主的钩子设置中选用一条命令。请将 `<runtime>` 换成运行目录的绝对路径。自定义库位置可追加 `--shelf-home` 参数。
+### 自动安装（推荐，v0.6.0+）
 
-| 触发时机 | 命令 |
-| --- | --- |
-| Claude Code 或 Codex 的 UserPromptSubmit | `node "<runtime>/bin/skill-shelf.mjs" route --host claude`（Codex 请将末尾参数改为 `codex`） |
-| Antigravity 每轮首次调用 | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity` |
+在 `apply` 时加上 `--install-hooks` 即可自动完成三宿主钩子注册（写入前自动备份原 `hooks.json` / `settings.json`，仅增量合并本工具条目，不改动用户原有配置和其他钩子）：
+
+```bash
+node bin/skill-shelf.mjs apply --install-hooks
+# 如后续只需停用自动路由钩子（保留 Core/Shelf 分层）：
+node bin/skill-shelf.mjs apply --no-install-hooks
+```
+
+执行 `restore` 时会自动先卸载所有宿主中的托管钩子条目，再清理运行目录。
+
+### 手动配置钩子
+
+若偏好手动注册，可在执行 `apply` 后将对应命令填入宿主钩子配置（请将 `<runtime>` 与 `<shelfHome>` 替换为绝对路径）：
+
+| 触发时机 | 配置文件 | 命令 |
+| --- | --- | --- |
+| Codex `UserPromptSubmit` | `~/.codex/hooks.json` | `node "<runtime>/bin/skill-shelf.mjs" route --host codex --shelf-home "<shelfHome>"` |
+| Claude Code `UserPromptSubmit` | `~/.claude/settings.json` | `node "<runtime>/bin/skill-shelf.mjs" route --host claude --shelf-home "<shelfHome>"` |
+| Antigravity `PreInvocation` | `~/.gemini/config/plugins/skill-shelf/hooks.json` | `node "<runtime>/bin/skill-shelf.mjs" route --host antigravity --shelf-home "<shelfHome>"` |
 
 钩子从标准输入读取一份 JSON，向标准输出返回 JSON。它结合显式技能名（兼容非 ASCII 名称）、可选的 `<shelfHome>/route-rules.json` 自定义正则规则（含组内 BM25 重排）、本地标签，以及带精度闸门的 BM25F + 内置中英双语同义词检索，推荐最多三个按需技能路径：
 

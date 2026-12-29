@@ -48,7 +48,8 @@ Present the audit summary and ask the user **once**:
 1. Which target hosts to configure (`codex`, `antigravity`, `claude`, or all detected).
 2. Whether to accept `suggestedCoreSkills` (default up to 30) or customize the Core list (e.g., adding/removing specific skills the user uses every day).
 3. If Antigravity is detected and `antigravityBudget.overWarningThreshold` is true (or `~/.agents/skills` has many non-core skills), ask whether to pass `--antigravity-hide-agents` to hide non-core `~/.agents/skills` via reversible `disable-model-invocation: true`.
-4. Whether to proceed with **Step 4 (Optional Bilingual Tag Enrichment)** after `apply`.
+4. Ask whether to pass `--install-hooks` to register the zero-LLM prompt routing hook automatically across the selected hosts (`~/.codex/hooks.json`, `~/.claude/settings.json`, and Antigravity plugin `hooks.json` — backed up, non-destructively merged, and cleanly removed by `restore` or `apply --no-install-hooks`).
+5. Whether to proceed with **Step 4 (Optional Custom Bilingual Tag Enrichment)** after `apply`.
 
 **Wait for user confirmation before proceeding.**
 
@@ -64,10 +65,10 @@ node "<REPO_DIR>/bin/skill-shelf.mjs" apply --hosts <comma-list> --core "<comma-
 
 If `--core` is long, write a temporary JSON array or newline-delimited file and pass `--core-file <path>`.
 
-Then apply for real:
+Then apply for real (include `--install-hooks` and/or `--antigravity-hide-agents` if approved in Step 2):
 
 ```bash
-node "<REPO_DIR>/bin/skill-shelf.mjs" apply --hosts <comma-list> --core "<comma-list>"
+node "<REPO_DIR>/bin/skill-shelf.mjs" apply --hosts <comma-list> --core "<comma-list>" --install-hooks
 ```
 
 If the user has a dedicated preference for max auto-core size without a custom list, pass `--max-core <N>` instead of `--core`.
